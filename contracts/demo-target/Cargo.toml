@@ -11,6 +11,8 @@ crate-type = ["lib", "cdylib"]
 
 [features]
 default = []
+# Variant selection: default = V1. If both features are active (e.g. --all-features),
+# `corrected-v2` takes precedence over `buggy-v2` so builds remain conflict-free.
 buggy-v2 = []
 corrected-v2 = []
 

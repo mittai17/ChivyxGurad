@@ -106,7 +106,7 @@ Both classical and post-quantum signatures sign the **exact 340-byte canonical `
 14. Verify `classical_sig` (64 bytes) against `policy.classical_pubkey` (32 bytes) over `manifest_bytes`. (Traps on failure.)
 15. Verify `pq_sig` (3,309 bytes) against `policy.pq_pubkey` (1,952 bytes) over `manifest_bytes`. (Traps on failure.)
 16. Update stored state (`last_release_seq`, `current_wasm_hash`, `current_version`), store bounded `ReleaseReceipt` keyed by `release_seq`, and emit a contract event.
-17. Execute `env.deployer().update_current_contract_wasm(BytesN::from_array(&env, &manifest.new_wasm_hash))`.
+17. Execute `env.deployer().update_current_contract(ContractExecutable::Wasm(BytesN::from_array(&env, &manifest.new_wasm_hash)))`.
 
 All state transitions in Soroban are atomic: if step 14, 15, or 17 traps or returns an error, all storage writes and events are rolled back by the Soroban host.
 

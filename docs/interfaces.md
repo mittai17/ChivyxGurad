@@ -6,7 +6,7 @@ All downstream workers must adhere to these crate boundaries and public API cont
 
 ## 1. `crates/protocol` (`chivyxgurad-protocol`, `#![no_std]`)
 
-Zero mandatory dependencies (`core` only). Optional additive features: `std`, `serde`.
+Zero mandatory dependencies (`core` only). Optional additive feature: `std`.
 
 ### Constants & Domain Tags
 - `pub const RELEASE_DOMAIN_V1: &[u8; 22] = b"CHIVYXGURAD/RELEASE/V1";`
@@ -114,17 +114,22 @@ Soroban contract library crate (`rlib`) providing:
 - `#[contracttype] pub struct PolicyConfig { ... }`
 - `#[contracttype] pub struct ReleaseReceipt { ... }`
 - `#[contracterror] pub enum GuardError { ... }`
-- `pub fn extract_contract_id(env: &Env, addr: &Address) -> Result<[u8; 32], GuardError>`
-- `pub fn verify_release_and_record(env: &Env, manifest_bytes: &Bytes, classical_sig: &BytesN<64>, pq_sig: &BytesN<3309>) -> Result<ReleaseManifestV1, GuardError>`
+- `pub fn compute_ed25519_key_id(env: &Env, pubkey: &BytesN<32>) -> BytesN<32>`
+- `pub fn compute_mldsa65_key_id(env: &Env, pubkey: &BytesN<1952>) -> BytesN<32>`
+- `pub fn decode_manifest(manifest_bytes: &Bytes) -> Result<ReleaseManifestV1, GuardError>`
+- `pub fn verify_hybrid_signatures(env: &Env, policy: &PolicyConfig, manifest_bytes: &Bytes, classical_sig: &BytesN<64>, pq_sig: &BytesN<3309>)`
+- Planned for `soroban-contracts` implementation:
+  - `pub fn extract_contract_id(env: &Env, addr: &Address) -> Result<[u8; 32], GuardError>`
+  - `pub fn verify_and_record_release(env: &Env, policy: &mut PolicyConfig, manifest_bytes: &Bytes, classical_sig: &BytesN<64>, pq_sig: &BytesN<3309>) -> Result<ReleaseManifestV1, GuardError>`
 
 ---
 
 ## 8. `contracts/demo-target` (`no_std`) & `contracts/release-gate` (`no_std`)
 
-- `contracts/demo-target` (built in V1, buggy V2, and corrected V2 variants via Cargo features or separate fixture modules):
+- `contracts/demo-target` (built in V1, `buggy-v2`, and `corrected-v2` variants via Cargo features; if both `--all-features` are enabled, `corrected-v2` takes precedence over `buggy-v2` so workspace `--all-features` builds remain conflict-free):
   - `initialize(env, admin_ed25519, admin_mldsa65, initial_wasm_hash, initial_version)`
-  - `increment(env, caller) -> u64` (buggy V2 intentionally breaks access control or counter invariant for differential test detection!)
-  - `version(env) -> u32`, `counter(env) -> u64`, `policy(env) -> PolicyConfig`, `release_receipt(env, seq: u64) -> Option<ReleaseReceipt>`
-  - `approve_and_execute(env, manifest: Bytes, classical_sig: BytesN<64>, pq_sig: BytesN<3309>) -> Result<(), GuardError>`
+  - `increment(env, caller) -> u64` (`buggy-v2` intentionally breaks access control or counter invariant for differential test detection)
+  - `version(env) -> u32`, `counter(env) -> u64`, `policy(env) -> Result<PolicyConfig, GuardError>`, `release_receipt(env, seq: u64) -> Option<ReleaseReceipt>`
+  - `approve_and_execute(env, manifest: Bytes, classical_sig: BytesN<64>, pq_sig: BytesN<3309>) -> Result<(), GuardError>` (upgrades via `env.deployer().update_current_contract(ContractExecutable::Wasm(...))`)
 - `contracts/release-gate`:
-  - Standalone immutable policy & receipt registry contract (`initialize`, `policy`, `verify_and_record_release`, `release_receipt`), establishing the P1 separation boundary.
+  - Standalone immutable policy & receipt registry contract (`initialize`, `policy(env) -> Result<PolicyConfig, GuardError>`, `verify_and_record_release`, `release_receipt`), establishing the P1 separation boundary.

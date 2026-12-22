@@ -111,6 +111,12 @@ pub fn compute_mldsa65_key_id(env: &Env, pubkey: &BytesN<MLDSA65_PUBKEY_LEN>) ->
     env.crypto().sha256(&preimage).into()
 }
 
+const RELEASE_MANIFEST_V1_LEN_U32: u32 = 340;
+const _: () = assert!(
+    RELEASE_MANIFEST_V1_LEN == 340,
+    "ReleaseManifestV1 wire length must stay 340 bytes"
+);
+
 /// Decodes a canonical 340-byte release manifest from Soroban [`Bytes`].
 ///
 /// # Errors
@@ -118,7 +124,7 @@ pub fn compute_mldsa65_key_id(env: &Env, pubkey: &BytesN<MLDSA65_PUBKEY_LEN>) ->
 /// Returns [`GuardError::InvalidManifest`] if `manifest_bytes` is not exactly 340 bytes
 /// or fails protocol validation.
 pub fn decode_manifest(manifest_bytes: &Bytes) -> Result<ReleaseManifestV1, GuardError> {
-    if manifest_bytes.len() != u32::try_from(RELEASE_MANIFEST_V1_LEN).unwrap_or(u32::MAX) {
+    if manifest_bytes.len() != RELEASE_MANIFEST_V1_LEN_U32 {
         return Err(GuardError::InvalidManifest);
     }
     let mut buf = [0_u8; RELEASE_MANIFEST_V1_LEN];

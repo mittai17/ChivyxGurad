@@ -14,7 +14,7 @@ flowchart TD
     CRYPTO --> PACK[Portable Release Packet]
     PACK --> STELLAR[crates/stellar: Simulate & Submit]
     STELLAR --> CONTRACT[contracts/demo-target + guard-interface]
-    CONTRACT -->|Verify Ed25519 + ML-DSA-65 + Anti-Replay| UPGRADE[update_current_contract_wasm]
+    CONTRACT -->|Verify Ed25519 + ML-DSA-65 + Anti-Replay| UPGRADE[update_current_contract]
     UPGRADE --> RECEIPT[On-chain Receipt + Event]
     RECEIPT --> VERIFIER[crates/verifier: Independent Audit]
     PACK --> VERIFIER
@@ -26,9 +26,9 @@ flowchart TD
 The workspace separates `no_std` protocol/contract crates from `std` host tooling:
 
 ### 2.1 `no_std` Layer (Shared Wire Format + Soroban Contracts)
-- **`crates/protocol`** (`#![no_std]`): Zero-allocation canonical binary encoder/decoder for `ReleaseManifestV1` (340 bytes) and `SpaceEvidenceManifestV1` (308 bytes), domain separation tags, key ID derivation helpers (pure byte layout), `OperationKind`, `EvidenceVerdict`, `SignerRole`, and `ProtocolError`. Supports optional `std` and `serde` features for host ergonomics.
-- **`contracts/guard-interface`** (`#![no_std]`): Soroban contract library crate (`rlib`) providing `#[contracttype]` definitions (`PolicyConfig`, `ReleaseReceipt`), `#[contracterror]` (`GuardError`), `extract_contract_id`, and `verify_and_record_release(...)` calling `env.crypto().ed25519_verify` and `env.crypto().ml_dsa_65_verify`.
-- **`contracts/demo-target`** (`#![no_std]`, `cdylib` + `rlib`): Self-upgrading demo fixture (V1, buggy V2, corrected V2) holding a persisted counter (`DataKey::Counter`) and contract version (`DataKey::Version`), initialized once, rejecting unauthorized upgrades, and upgrading atomically via `env.deployer().update_current_contract_wasm(new_wasm_hash)`.
+- **`crates/protocol`** (`#![no_std]`): Zero-allocation canonical binary encoder/decoder for `ReleaseManifestV1` (340 bytes) and `SpaceEvidenceManifestV1` (308 bytes), domain separation tags, key ID derivation helpers (pure byte layout), `OperationKind`, `EvidenceVerdict`, `SignerRole`, and `ProtocolError`. Supports optional `std` feature for host ergonomics.
+- **`contracts/guard-interface`** (`#![no_std]`): Soroban contract library crate (`rlib`) providing `#[contracttype]` definitions (`PolicyConfig`, `ReleaseReceipt`), `#[contracterror]` (`GuardError`), `compute_ed25519_key_id`, `compute_mldsa65_key_id`, `decode_manifest`, `verify_hybrid_signatures`, and planned `extract_contract_id` / `verify_and_record_release(...)` calling `env.crypto().ed25519_verify` and `env.crypto().ml_dsa_65_verify`.
+- **`contracts/demo-target`** (`#![no_std]`, `cdylib` + `rlib`): Self-upgrading demo fixture (V1, buggy V2, corrected V2) holding a persisted counter (`DataKey::Counter`) and policy/version state (`DataKey::Policy`), initialized once, rejecting unauthorized upgrades, and upgrading atomically via `env.deployer().update_current_contract(ContractExecutable::Wasm(new_wasm_hash))`.
 - **`contracts/release-gate`** (`#![no_std]`, `cdylib` + `rlib`): Standalone non-upgradeable release receipt/policy gate contract establishing the P1 separation boundary (where a fixed gate contract authorizes releases and records immutable receipts) and P1 `SpaceEvidence` publication registry.
 
 ### 2.2 `std` Host Layer
@@ -63,7 +63,7 @@ No host crate depends on `apps/*`, and no contract depends on `crates/crypto`, `
 ## 4. Trust Boundaries & Explicit Limitations
 
 1. **Off-chain test truth:** Soroban verifies cryptographic signatures from pinned classical and PQ role keys over a manifest committing to `report_hash` and `new_wasm_hash`. The chain does **not** re-execute off-chain tests or prove their truthfulness.
-2. **Self-upgrading P0 fixture limitation:** In P0, `contracts/demo-target` executes `update_current_contract_wasm`. If duly authorized keys sign a malicious V2 binary that strips out `guard-interface`, the chain cannot prevent future unguarded upgrades once that code is installed.
+2. **Self-upgrading P0 fixture limitation:** In P0, `contracts/demo-target` executes `update_current_contract(ContractExecutable::Wasm(...))`. If duly authorized keys sign a malicious V2 binary that strips out `guard-interface`, the chain cannot prevent future unguarded upgrades once that code is installed.
 3. **Contract-level PQ boundary:** Protocol 30 ML-DSA-65 verification secures the contract-level release approval payload. Outer Stellar transaction envelope submission still relies on standard Stellar account/Ed25519 transaction authorization.
 
 ## 5. Extension Boundary for P1 & Section 25 (ChivyxGurad Space)
