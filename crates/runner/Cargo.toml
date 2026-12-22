@@ -1,0 +1,18 @@
+[package]
+name = "chivyxgurad-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic differential test engine for Soroban contract upgrade candidates"
+
+[dependencies]
+chivyxgurad-protocol = { workspace = true, features = ["std"] }
+chivyxgurad-crypto.workspace = true
+chivyxgurad-evidence.workspace = true
+soroban-sdk = { workspace = true, features = ["testutils"] }
+wasmparser.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

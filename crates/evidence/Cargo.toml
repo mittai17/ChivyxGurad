@@ -1,0 +1,18 @@
+[package]
+name = "chivyxgurad-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable release packet serialization, differential reports, and receipt records"
+
+[dependencies]
+chivyxgurad-protocol = { workspace = true, features = ["std"] }
+chivyxgurad-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "chivyxgurad-demo-target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Self-upgrading Soroban demo fixture enforcing hybrid Ed25519 + ML-DSA-65 release authorization"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+default = []
+buggy-v2 = []
+corrected-v2 = []
+
+[dependencies]
+soroban-sdk.workspace = true
+chivyxgurad-protocol.workspace = true
+chivyxgurad-guard-interface.workspace = true
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+chivyxgurad-crypto.workspace = true
+
+[lints]
+workspace = true

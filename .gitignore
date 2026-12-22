@@ -1,0 +1,29 @@
+# Build artifacts
+/target/
+**/target/
+*.rs.bk
+*.pdb
+
+# Local keys and secret material (NEVER commit private keys)
+local-keys/
+*.key
+*.pem
+*.sk
+*.secret
+.env
+.env.*
+!.env.example
+
+# Temporary demo/scratch outputs
+/tmp-demo/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

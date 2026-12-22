@@ -1,0 +1,72 @@
+# ChivyxGurad Architecture
+
+## 1. Overview
+
+ChivyxGurad links an exact Soroban candidate WASM binary and its differential test evidence to a canonical binary release manifest, requires hybrid **Ed25519 AND ML-DSA-65** signatures over that manifest, and enforces authorization inside a Soroban contract using Protocol 30 native ML-DSA-65 verification before applying an upgrade.
+
+```mermaid
+flowchart TD
+    DEV[Developer / CI] --> BUILD[Build candidate WASM]
+    BUILD --> RUNNER[crates/runner: Differential Test Engine]
+    RUNNER --> EVID[crates/evidence: report.json + SHA-256]
+    EVID --> PROTO[crates/protocol: 340B ReleaseManifestV1]
+    PROTO --> CRYPTO[crates/crypto: Ed25519 + ML-DSA-65]
+    CRYPTO --> PACK[Portable Release Packet]
+    PACK --> STELLAR[crates/stellar: Simulate & Submit]
+    STELLAR --> CONTRACT[contracts/demo-target + guard-interface]
+    CONTRACT -->|Verify Ed25519 + ML-DSA-65 + Anti-Replay| UPGRADE[update_current_contract_wasm]
+    UPGRADE --> RECEIPT[On-chain Receipt + Event]
+    RECEIPT --> VERIFIER[crates/verifier: Independent Audit]
+    PACK --> VERIFIER
+    VERIFIER --> UI[apps/cli & apps/studio]
+```
+
+## 2. Workspace Layout & Crate Boundaries
+
+The workspace separates `no_std` protocol/contract crates from `std` host tooling:
+
+### 2.1 `no_std` Layer (Shared Wire Format + Soroban Contracts)
+- **`crates/protocol`** (`#![no_std]`): Zero-allocation canonical binary encoder/decoder for `ReleaseManifestV1` (340 bytes) and `SpaceEvidenceManifestV1` (308 bytes), domain separation tags, key ID derivation helpers (pure byte layout), `OperationKind`, `EvidenceVerdict`, `SignerRole`, and `ProtocolError`. Supports optional `std` and `serde` features for host ergonomics.
+- **`contracts/guard-interface`** (`#![no_std]`): Soroban contract library crate (`rlib`) providing `#[contracttype]` definitions (`PolicyConfig`, `ReleaseReceipt`), `#[contracterror]` (`GuardError`), `extract_contract_id`, and `verify_and_record_release(...)` calling `env.crypto().ed25519_verify` and `env.crypto().ml_dsa_65_verify`.
+- **`contracts/demo-target`** (`#![no_std]`, `cdylib` + `rlib`): Self-upgrading demo fixture (V1, buggy V2, corrected V2) holding a persisted counter (`DataKey::Counter`) and contract version (`DataKey::Version`), initialized once, rejecting unauthorized upgrades, and upgrading atomically via `env.deployer().update_current_contract_wasm(new_wasm_hash)`.
+- **`contracts/release-gate`** (`#![no_std]`, `cdylib` + `rlib`): Standalone non-upgradeable release receipt/policy gate contract establishing the P1 separation boundary (where a fixed gate contract authorizes releases and records immutable receipts) and P1 `SpaceEvidence` publication registry.
+
+### 2.2 `std` Host Layer
+- **`crates/crypto`**: Off-chain key generation, zeroized secret key storage (`zeroize`), FIPS 204 ML-DSA-65 pure-mode signing/verification, strict Ed25519 signing/verification, SHA-256 hashing, and `KeyId` computation (`SHA-256(domain || pubkey)`).
+- **`crates/evidence`**: Portable release packet directory reader/writer (`manifest.bin`, `manifest.json`, `report.json`, `candidate.wasm`, `classical-signature.bin`, `pq-signature.bin`, `policy-public.json`, `receipt.json`, `build-info.json`) with bounded read limits and canonical `DiffReport` types.
+- **`crates/runner`**: Deterministic differential test runner executing reproducible scenarios against isolated Soroban test environments for V1, buggy V2, and corrected V2 WASM/contract fixtures, producing `DiffReport` with `PASS`/`FAIL`/`SKIP`/`ERROR` statuses.
+- **`crates/stellar`**: Stellar Testnet integration (wrapping `stellar` CLI / Soroban RPC) for contract deployment, transaction simulation, fee/resource measurement, explicit submission, final transaction polling, and fetching on-chain contract executable hashes & receipts.
+- **`crates/verifier`**: Independent read-only verifier recomputing artifact & report SHA-256 digests, verifying Ed25519 + ML-DSA-65 signatures against `policy-public.json` and canonical `manifest.bin`, checking policy epoch/sequence/expiry, and reconciling against on-chain `ReceiptRecord` -> unified `VerificationStatus` (Section 13.3).
+
+### 2.3 Applications
+- **`apps/cli`** (`chivyxgurad`): Developer & CI CLI with typed subcommands (`init`, `keys`, `compare`, `release`, `verify`, `demo`), JSON output flag, and distinct exit codes (`0` OK, `2` policy/test rejection, `3` malformed input, `4` network/RPC failure, `5` incomplete evidence).
+- **`apps/studio`**: Read-only Dioxus dashboard displaying Overview, Contract Comparison, Release Detail, Verification, and Quantum Center views from real exported packets and ledger results.
+
+## 3. Dependency Flow (Acyclic)
+
+```text
+crates/protocol (no_std)
+ ├── contracts/guard-interface (no_std)
+ │    ├── contracts/demo-target (no_std)
+ │    └── contracts/release-gate (no_std)
+ ├── crates/crypto
+ │    ├── crates/evidence
+ │    │    ├── crates/runner
+ │    │    ├── crates/stellar
+ │    │    └── crates/verifier
+ │    │         ├── apps/cli
+ │    │         └── apps/studio
+```
+
+No host crate depends on `apps/*`, and no contract depends on `crates/crypto`, `crates/evidence`, `crates/runner`, `crates/stellar`, or `crates/verifier`.
+
+## 4. Trust Boundaries & Explicit Limitations
+
+1. **Off-chain test truth:** Soroban verifies cryptographic signatures from pinned classical and PQ role keys over a manifest committing to `report_hash` and `new_wasm_hash`. The chain does **not** re-execute off-chain tests or prove their truthfulness.
+2. **Self-upgrading P0 fixture limitation:** In P0, `contracts/demo-target` executes `update_current_contract_wasm`. If duly authorized keys sign a malicious V2 binary that strips out `guard-interface`, the chain cannot prevent future unguarded upgrades once that code is installed.
+3. **Contract-level PQ boundary:** Protocol 30 ML-DSA-65 verification secures the contract-level release approval payload. Outer Stellar transaction envelope submission still relies on standard Stellar account/Ed25519 transaction authorization.
+
+## 5. Extension Boundary for P1 & Section 25 (ChivyxGurad Space)
+
+- **P1 Crypto Agility & Rotation:** `ReleaseManifestV1` already includes `operation` (`KeyRotation = 2`, `PolicyFreeze = 3`, `PolicyUnfreeze = 4`) and `policy_epoch`.
+- **Section 25 Aerospace Evidence:** `crates/protocol` reserves a separate domain tag `CHIVYXGURAD/SPACE-EVIDENCE/V1` and `SpaceEvidenceManifestV1` so future `crates/space-*` crates and `contracts/space-evidence-registry` reuse `crates/crypto`, `crates/verifier`, and `contracts/guard-interface` without any cross-domain replay risk against `ContractUpgrade` manifests.

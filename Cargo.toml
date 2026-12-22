@@ -1,0 +1,112 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/crypto",
+    "crates/evidence",
+    "crates/runner",
+    "crates/stellar",
+    "crates/verifier",
+    "contracts/guard-interface",
+    "contracts/demo-target",
+    "contracts/release-gate",
+    "apps/cli",
+    "apps/studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/mittai17/ChivyxGuard"
+
+[workspace.dependencies]
+# Internal workspace crates
+chivyxgurad-protocol = { path = "crates/protocol", default-features = false }
+chivyxgurad-crypto = { path = "crates/crypto" }
+chivyxgurad-evidence = { path = "crates/evidence" }
+chivyxgurad-runner = { path = "crates/runner" }
+chivyxgurad-stellar = { path = "crates/stellar" }
+chivyxgurad-verifier = { path = "crates/verifier" }
+chivyxgurad-guard-interface = { path = "contracts/guard-interface" }
+
+# Stellar / Soroban (Protocol 30)
+soroban-sdk = "30.1.0"
+
+# Cryptography & secret hygiene
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1.8", features = ["derive"] }
+getrandom = "0.2"
+hex = "0.4"
+
+# Host serialization, CLI, errors, WASM, testing, UI
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+wasmparser = "0.264"
+proptest = "1.12"
+dioxus = { version = "0.7.10", features = ["desktop"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+missing_assert_message = "warn"
+
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+exhaustive_enums = "warn"
+
+string_add = "warn"
+wildcard_imports = "warn"
+
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

@@ -1,0 +1,19 @@
+[package]
+name = "chivyxgurad-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Off-chain Ed25519 + ML-DSA-65 hybrid signing, verification, and zeroized key management"
+
+[dependencies]
+chivyxgurad-protocol = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
+ml-dsa.workspace = true
+sha2 = { workspace = true, features = ["std"] }
+zeroize.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
