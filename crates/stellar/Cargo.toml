@@ -9,6 +9,7 @@ description = "Stellar CLI and Soroban RPC adapter for simulation, submission, a
 [dependencies]
 chivyxgurad-protocol = { workspace = true, features = ["std"] }
 chivyxgurad-evidence.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

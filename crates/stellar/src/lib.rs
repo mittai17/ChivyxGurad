@@ -1,24 +1,16 @@
 //! Stellar CLI and Soroban RPC adapter for simulation, submission, and receipt lookup.
 
-use thiserror::Error;
+pub mod client;
+pub mod error;
+pub mod network;
+pub mod runner;
+pub mod types;
 
-/// Supported Stellar target networks (no silent fallback to Mainnet).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StellarNetwork {
-    /// Stellar public Testnet.
-    Testnet,
-    /// Local standalone development network.
-    Standalone,
-    /// Stellar Futurenet.
-    Futurenet,
-}
-
-/// Error returned by Stellar CLI or RPC operations.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum StellarError {
-    /// Unsupported or unknown network identifier.
-    #[error("unsupported network: {0}")]
-    UnsupportedNetwork(String),
-}
+pub use client::StellarClient;
+pub use error::StellarError;
+pub use network::{NetworkConfig, SourceAccount, StellarNetwork};
+pub use runner::{CommandOutput, CommandRunner, CommandSpec, ProcessCommandRunner};
+pub use types::{
+    ContractPolicy, ContractReleaseReceipt, DeployOptions, InvokeOptions, SimulationResult,
+    TxFinalStatus, TxOutcome, WasmSource,
+};

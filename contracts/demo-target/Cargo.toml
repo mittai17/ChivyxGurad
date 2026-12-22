@@ -23,7 +23,10 @@ chivyxgurad-guard-interface.workspace = true
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
-chivyxgurad-crypto.workspace = true
+ed25519-dalek.workspace = true
+ml-dsa.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

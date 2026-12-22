@@ -3,10 +3,19 @@
 #![no_std]
 
 use chivyxgurad_protocol::{
-    KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1, MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN,
-    RELEASE_MANIFEST_V1_LEN, ReleaseManifestV1,
+    EvidenceVerdict, KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1, MLDSA65_PUBKEY_LEN,
+    MLDSA65_SIG_LEN, OperationKind, RELEASE_MANIFEST_V1_LEN, ReleaseManifestV1,
 };
-use soroban_sdk::{Bytes, BytesN, Env, contracterror, contracttype};
+use soroban_sdk::{Address, Bytes, BytesN, Env, contracterror, contracttype, xdr::ToXdr};
+
+/// Ledger count in one day (~5 seconds per ledger).
+pub const DAY_IN_LEDGERS: u32 = 17_280;
+
+/// Instance and persistent storage TTL extension threshold (30 days).
+pub const TTL_BUMP_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
+
+/// Instance and persistent storage TTL extension target (120 days).
+pub const TTL_BUMP_TO: u32 = 120 * DAY_IN_LEDGERS;
 
 /// Errors returned by the hybrid release authorization guard.
 #[contracterror]
@@ -132,9 +141,37 @@ pub fn decode_manifest(manifest_bytes: &Bytes) -> Result<ReleaseManifestV1, Guar
     ReleaseManifestV1::decode_bytes(&buf).map_err(|_| GuardError::InvalidManifest)
 }
 
+/// Exact XDR length of `ScVal::Address(ScAddress::Contract(ContractId(Hash)))`.
+const CONTRACT_ADDRESS_XDR_LEN: u32 = 40;
+/// Big-endian XDR prefix for `ScValType::Address` (18) + `ScAddressType::Contract` (1).
+const CONTRACT_ADDRESS_XDR_PREFIX: [u8; 8] = [0, 0, 0, 18, 0, 0, 0, 1];
+
+/// Extracts the raw 32-byte contract ID from a Soroban contract [`Address`].
+///
+/// # Errors
+///
+/// Returns [`GuardError::TargetMismatch`] if `addr` is not a Stellar contract (`C...`) address.
+pub fn extract_contract_id(env: &Env, addr: &Address) -> Result<[u8; 32], GuardError> {
+    let xdr = addr.to_xdr(env);
+    if xdr.len() != CONTRACT_ADDRESS_XDR_LEN {
+        return Err(GuardError::TargetMismatch);
+    }
+    let mut buf = [0_u8; 40];
+    xdr.copy_into_slice(&mut buf);
+    if buf[0..8] != CONTRACT_ADDRESS_XDR_PREFIX {
+        return Err(GuardError::TargetMismatch);
+    }
+    let mut contract_id = [0_u8; 32];
+    contract_id.copy_from_slice(&buf[8..40]);
+    Ok(contract_id)
+}
+
 /// Verifies both Ed25519 and Protocol 30 native ML-DSA-65 signatures over `manifest_bytes`.
 ///
-/// Note: Soroban host crypto verification traps if either signature is invalid.
+/// # Panics
+///
+/// Traps in the Soroban host if either the Ed25519 or ML-DSA-65 signature is invalid
+/// or malformed.
 pub fn verify_hybrid_signatures(
     env: &Env,
     policy: &PolicyConfig,
@@ -147,4 +184,506 @@ pub fn verify_hybrid_signatures(
     let empty_ctx = Bytes::new(env);
     env.crypto()
         .ml_dsa_65_verify(&policy.pq_pubkey, manifest_bytes, pq_sig, &empty_ctx);
+}
+
+/// Validates every fail-closed release policy check, verifies hybrid Ed25519 + ML-DSA-65
+/// signatures, and advances `policy` state in place.
+///
+/// In P0 (`docs/protocol.md`), only [`EvidenceVerdict::Passed`] is accepted for
+/// [`OperationKind::ContractUpgrade`]; [`EvidenceVerdict::PassedWithWarnings`],
+/// [`EvidenceVerdict::Failed`], and [`EvidenceVerdict::Incomplete`] fail closed with
+/// [`GuardError::InvalidVerdict`].
+///
+/// # Errors
+///
+/// Returns a [`GuardError`] if the policy is frozen, manifest decoding fails, any
+/// binding/state/sequence/epoch/expiry/verdict/signer check fails, or `last_release_seq`
+/// would overflow.
+///
+/// # Panics
+///
+/// Traps in the Soroban host if either the Ed25519 or ML-DSA-65 signature fails
+/// cryptographic verification.
+pub fn verify_and_record_release(
+    env: &Env,
+    policy: &mut PolicyConfig,
+    manifest_bytes: &Bytes,
+    classical_sig: &BytesN<64>,
+    pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+) -> Result<ReleaseManifestV1, GuardError> {
+    if policy.frozen {
+        return Err(GuardError::PolicyFrozen);
+    }
+
+    let manifest = decode_manifest(manifest_bytes)?;
+    if manifest.operation != OperationKind::ContractUpgrade {
+        return Err(GuardError::UnsupportedOperation);
+    }
+
+    if manifest.network_id.as_bytes() != &env.ledger().network_id().to_array() {
+        return Err(GuardError::NetworkMismatch);
+    }
+
+    if manifest.gate_contract_id.as_bytes() != &policy.gate_contract_id.to_array()
+        || manifest.target_contract_id.as_bytes() != &policy.target_contract_id.to_array()
+    {
+        return Err(GuardError::TargetMismatch);
+    }
+
+    if policy.policy_epoch == 0 || manifest.policy_epoch != policy.policy_epoch {
+        return Err(GuardError::PolicyEpochMismatch);
+    }
+
+    let Some(expected_seq) = policy.last_release_seq.checked_add(1) else {
+        return Err(GuardError::StaleSequence);
+    };
+    if manifest.release_seq != expected_seq {
+        return Err(GuardError::StaleSequence);
+    }
+
+    if manifest.expires_at_ledger < env.ledger().sequence() {
+        return Err(GuardError::ExpiredProposal);
+    }
+
+    if manifest.expected_prev_wasm_hash.as_bytes() != &policy.current_wasm_hash.to_array()
+        || manifest.target_version <= policy.current_version
+    {
+        return Err(GuardError::StateMismatch);
+    }
+
+    if manifest.verdict != EvidenceVerdict::Passed {
+        return Err(GuardError::InvalidVerdict);
+    }
+
+    let derived_classical_id = compute_ed25519_key_id(env, &policy.classical_pubkey);
+    let derived_pq_id = compute_mldsa65_key_id(env, &policy.pq_pubkey);
+    if derived_classical_id != policy.classical_key_id
+        || derived_pq_id != policy.pq_key_id
+        || manifest.classical_key_id.as_bytes() != &policy.classical_key_id.to_array()
+        || u32::from(manifest.classical_role.to_u8()) != policy.classical_role
+        || manifest.pq_key_id.as_bytes() != &policy.pq_key_id.to_array()
+        || u32::from(manifest.pq_role.to_u8()) != policy.pq_role
+    {
+        return Err(GuardError::SignerMismatch);
+    }
+
+    verify_hybrid_signatures(env, policy, manifest_bytes, classical_sig, pq_sig);
+
+    policy.last_release_seq = manifest.release_seq;
+    policy.current_wasm_hash = BytesN::from_array(env, manifest.new_wasm_hash.as_bytes());
+    policy.current_version = manifest.target_version;
+
+    Ok(manifest)
+}
+
+/// Constructs a bounded [`ReleaseReceipt`] from a verified canonical manifest.
+pub fn build_release_receipt(
+    env: &Env,
+    manifest_bytes: &Bytes,
+    manifest: &ReleaseManifestV1,
+) -> ReleaseReceipt {
+    ReleaseReceipt {
+        release_seq: manifest.release_seq,
+        policy_epoch: manifest.policy_epoch,
+        manifest_digest: env.crypto().sha256(manifest_bytes).into(),
+        new_wasm_hash: BytesN::from_array(env, manifest.new_wasm_hash.as_bytes()),
+        report_hash: BytesN::from_array(env, manifest.report_hash.as_bytes()),
+        target_version: manifest.target_version,
+        executed_at_ledger: env.ledger().sequence(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chivyxgurad_protocol::{
+        ContractId32, Digest32, KeyId, NetworkId32, RELEASE_DOMAIN_V1, SignerRole,
+    };
+    use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
+    use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey, signature::Signer as _};
+    use sha2::{Digest, Sha256};
+    use soroban_sdk::testutils::{Address as _, EnvTestConfig, Ledger as _};
+
+    fn test_env() -> Env {
+        Env::new_with_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        })
+    }
+
+    struct TestFixture {
+        env: Env,
+        ed_sk: EdSigningKey,
+        ml_sk: MlSigningKey<MlDsa65>,
+        policy: PolicyConfig,
+        manifest: ReleaseManifestV1,
+    }
+
+    fn deterministic_fixture() -> TestFixture {
+        let env = test_env();
+        env.ledger().set_sequence_number(100);
+
+        let ed_seed = [0x17_u8; 32];
+        let ed_signing = EdSigningKey::from_bytes(&ed_seed);
+        let ed_pk_bytes = ed_signing.verifying_key().to_bytes();
+
+        let ml_seed: ml_dsa::Seed = [0x29_u8; 32].into();
+        let ml_signing = MlSigningKey::<MlDsa65>::from_seed(&ml_seed);
+        let ml_pk_bytes: [u8; MLDSA65_PUBKEY_LEN] = ml_signing.verifying_key().encode().into();
+
+        let ed_pubkey = BytesN::from_array(&env, &ed_pk_bytes);
+        let ml_pubkey = BytesN::from_array(&env, &ml_pk_bytes);
+        let classical_key_id = compute_ed25519_key_id(&env, &ed_pubkey);
+        let pq_key_id = compute_mldsa65_key_id(&env, &ml_pubkey);
+
+        let gate_addr = Address::generate(&env);
+        let target_addr = Address::generate(&env);
+        let gate_id = extract_contract_id(&env, &gate_addr).expect("contract address");
+        let target_id = extract_contract_id(&env, &target_addr).expect("contract address");
+
+        let prev_wasm = [0xAA_u8; 32];
+        let new_wasm = [0xBB_u8; 32];
+
+        let policy = PolicyConfig {
+            gate_contract_id: BytesN::from_array(&env, &gate_id),
+            target_contract_id: BytesN::from_array(&env, &target_id),
+            classical_pubkey: ed_pubkey,
+            classical_key_id: classical_key_id.clone(),
+            classical_role: u32::from(SignerRole::Maintainer.to_u8()),
+            pq_pubkey: ml_pubkey,
+            pq_key_id: pq_key_id.clone(),
+            pq_role: u32::from(SignerRole::SecurityReviewer.to_u8()),
+            policy_epoch: 1,
+            last_release_seq: 0,
+            current_wasm_hash: BytesN::from_array(&env, &prev_wasm),
+            current_version: 1,
+            frozen: false,
+        };
+
+        let manifest = ReleaseManifestV1 {
+            operation: OperationKind::ContractUpgrade,
+            network_id: NetworkId32(env.ledger().network_id().to_array()),
+            gate_contract_id: ContractId32(gate_id),
+            target_contract_id: ContractId32(target_id),
+            expected_prev_wasm_hash: Digest32(prev_wasm),
+            new_wasm_hash: Digest32(new_wasm),
+            target_version: 2,
+            report_hash: Digest32([0xCC; 32]),
+            build_commitment: Digest32([0xDD; 32]),
+            verdict: EvidenceVerdict::Passed,
+            policy_epoch: 1,
+            release_seq: 1,
+            expires_at_ledger: 500,
+            classical_key_id: KeyId(classical_key_id.to_array()),
+            pq_key_id: KeyId(pq_key_id.to_array()),
+            classical_role: SignerRole::Maintainer,
+            pq_role: SignerRole::SecurityReviewer,
+        };
+
+        TestFixture {
+            env,
+            ed_sk: ed_signing,
+            ml_sk: ml_signing,
+            policy,
+            manifest,
+        }
+    }
+
+    fn sign_manifest(
+        fixture: &TestFixture,
+        manifest: &ReleaseManifestV1,
+    ) -> (Bytes, BytesN<64>, BytesN<MLDSA65_SIG_LEN>) {
+        let raw = manifest.encode_bytes();
+        let ed_sig = fixture.ed_sk.sign(&raw).to_bytes();
+        let ml_sig: [u8; MLDSA65_SIG_LEN] = fixture.ml_sk.sign(&raw).encode().into();
+        (
+            Bytes::from_slice(&fixture.env, &raw),
+            BytesN::from_array(&fixture.env, &ed_sig),
+            BytesN::from_array(&fixture.env, &ml_sig),
+        )
+    }
+
+    #[test]
+    fn key_id_matches_offchain_sha256_domain_separation() {
+        let fixture = deterministic_fixture();
+        let mut ed_hasher = Sha256::new();
+        ed_hasher.update(KEY_ID_ED25519_DOMAIN_V1);
+        ed_hasher.update(fixture.ed_sk.verifying_key().to_bytes());
+        let expected_ed: [u8; 32] = ed_hasher.finalize().into();
+        assert_eq!(
+            fixture.policy.classical_key_id.to_array(),
+            expected_ed,
+            "Ed25519 KeyId must match SHA-256(domain || pubkey)"
+        );
+
+        let mut ml_hasher = Sha256::new();
+        ml_hasher.update(KEY_ID_MLDSA65_DOMAIN_V1);
+        ml_hasher.update(fixture.policy.pq_pubkey.to_array());
+        let expected_ml: [u8; 32] = ml_hasher.finalize().into();
+        assert_eq!(
+            fixture.policy.pq_key_id.to_array(),
+            expected_ml,
+            "ML-DSA-65 KeyId must match SHA-256(domain || pubkey)"
+        );
+    }
+
+    #[test]
+    fn extract_contract_id_rejects_account_address() {
+        let env = test_env();
+        let account = Address::from_str(
+            &env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        );
+        assert_eq!(
+            extract_contract_id(&env, &account),
+            Err(GuardError::TargetMismatch),
+            "classic account address must not be treated as contract ID"
+        );
+    }
+
+    #[test]
+    fn valid_hybrid_release_succeeds_and_advances_policy() {
+        let mut fixture = deterministic_fixture();
+        let (manifest_bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+
+        let decoded = verify_and_record_release(
+            &fixture.env,
+            &mut fixture.policy,
+            &manifest_bytes,
+            &ed_sig,
+            &ml_sig,
+        )
+        .expect("valid hybrid release must pass");
+
+        assert_eq!(decoded, fixture.manifest);
+        assert_eq!(fixture.policy.last_release_seq, 1);
+        assert_eq!(fixture.policy.current_version, 2);
+        assert_eq!(
+            fixture.policy.current_wasm_hash.to_array(),
+            *fixture.manifest.new_wasm_hash.as_bytes()
+        );
+
+        let receipt = build_release_receipt(&fixture.env, &manifest_bytes, &decoded);
+        assert_eq!(receipt.release_seq, 1);
+        assert_eq!(receipt.executed_at_ledger, 100);
+        assert_eq!(receipt.target_version, 2);
+    }
+
+    #[test]
+    fn reject_invalid_manifest_length_and_domain() {
+        let mut fixture = deterministic_fixture();
+        let (manifest_bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+
+        let short = manifest_bytes.slice(0..339);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &short, &ed_sig, &ml_sig),
+            Err(GuardError::InvalidManifest)
+        );
+
+        let mut bad_domain = fixture.manifest.encode_bytes();
+        assert_eq!(&bad_domain[0..22], RELEASE_DOMAIN_V1);
+        bad_domain[0] = b'Z';
+        let bad_bytes = Bytes::from_slice(&fixture.env, &bad_domain);
+        assert_eq!(
+            verify_and_record_release(
+                &fixture.env,
+                &mut fixture.policy,
+                &bad_bytes,
+                &ed_sig,
+                &ml_sig
+            ),
+            Err(GuardError::InvalidManifest)
+        );
+    }
+
+    #[test]
+    fn reject_frozen_policy_and_wrong_operation() {
+        let mut fixture = deterministic_fixture();
+        let (manifest_bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+
+        fixture.policy.frozen = true;
+        assert_eq!(
+            verify_and_record_release(
+                &fixture.env,
+                &mut fixture.policy,
+                &manifest_bytes,
+                &ed_sig,
+                &ml_sig
+            ),
+            Err(GuardError::PolicyFrozen)
+        );
+        fixture.policy.frozen = false;
+
+        let mut key_rot = fixture.manifest;
+        key_rot.operation = OperationKind::KeyRotation;
+        let (rot_bytes, rot_ed, rot_ml) = sign_manifest(&fixture, &key_rot);
+        assert_eq!(
+            verify_and_record_release(
+                &fixture.env,
+                &mut fixture.policy,
+                &rot_bytes,
+                &rot_ed,
+                &rot_ml
+            ),
+            Err(GuardError::UnsupportedOperation)
+        );
+    }
+
+    #[test]
+    fn reject_network_target_epoch_seq_expiry_state_verdict_signer() {
+        let mut fixture = deterministic_fixture();
+
+        // Wrong network ID
+        let mut bad_net = fixture.manifest;
+        bad_net.network_id = NetworkId32([0x01; 32]);
+        let (b, es, ms) = sign_manifest(&fixture, &bad_net);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::NetworkMismatch)
+        );
+
+        // Wrong target contract ID
+        let mut bad_target = fixture.manifest;
+        bad_target.target_contract_id = ContractId32([0x02; 32]);
+        let (b, es, ms) = sign_manifest(&fixture, &bad_target);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::TargetMismatch)
+        );
+
+        // Wrong gate contract ID
+        let mut bad_gate = fixture.manifest;
+        bad_gate.gate_contract_id = ContractId32([0x03; 32]);
+        let (b, es, ms) = sign_manifest(&fixture, &bad_gate);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::TargetMismatch)
+        );
+
+        // Wrong policy epoch
+        let mut bad_epoch = fixture.manifest;
+        bad_epoch.policy_epoch = 2;
+        let (b, es, ms) = sign_manifest(&fixture, &bad_epoch);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::PolicyEpochMismatch)
+        );
+
+        // Stale / skipped release sequence
+        let mut bad_seq = fixture.manifest;
+        bad_seq.release_seq = 2;
+        let (b, es, ms) = sign_manifest(&fixture, &bad_seq);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::StaleSequence)
+        );
+
+        // Expired proposal
+        let mut expired = fixture.manifest;
+        expired.expires_at_ledger = 99;
+        let (b, es, ms) = sign_manifest(&fixture, &expired);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::ExpiredProposal)
+        );
+
+        // Wrong previous WASM hash
+        let mut bad_prev = fixture.manifest;
+        bad_prev.expected_prev_wasm_hash = Digest32([0xEE; 32]);
+        let (b, es, ms) = sign_manifest(&fixture, &bad_prev);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::StateMismatch)
+        );
+
+        // Non-increasing target version
+        let mut bad_ver = fixture.manifest;
+        bad_ver.target_version = 1;
+        let (b, es, ms) = sign_manifest(&fixture, &bad_ver);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::StateMismatch)
+        );
+
+        // Non-Passed verdicts fail closed
+        for verdict in [
+            EvidenceVerdict::PassedWithWarnings,
+            EvidenceVerdict::Failed,
+            EvidenceVerdict::Incomplete,
+        ] {
+            let mut bad_verdict = fixture.manifest;
+            bad_verdict.verdict = verdict;
+            let (b, es, ms) = sign_manifest(&fixture, &bad_verdict);
+            assert_eq!(
+                verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+                Err(GuardError::InvalidVerdict)
+            );
+        }
+
+        // Wrong signer KeyId / role
+        let mut bad_signer = fixture.manifest;
+        bad_signer.pq_role = SignerRole::Governance;
+        let (b, es, ms) = sign_manifest(&fixture, &bad_signer);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &b, &es, &ms),
+            Err(GuardError::SignerMismatch)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Crypto, InvalidInput)")]
+    fn bad_ed25519_signature_traps_fail_closed() {
+        let mut fixture = deterministic_fixture();
+        let (manifest_bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+        let mut corrupted = ed_sig.to_array();
+        corrupted[0] ^= 0xFF;
+        let bad_ed = BytesN::from_array(&fixture.env, &corrupted);
+        let _ = verify_and_record_release(
+            &fixture.env,
+            &mut fixture.policy,
+            &manifest_bytes,
+            &bad_ed,
+            &ml_sig,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Crypto, InvalidInput)")]
+    fn bad_mldsa65_signature_traps_fail_closed() {
+        let mut fixture = deterministic_fixture();
+        let (manifest_bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+        let mut corrupted = ml_sig.to_array();
+        corrupted[0] ^= 0xFF;
+        let bad_ml = BytesN::from_array(&fixture.env, &corrupted);
+        let _ = verify_and_record_release(
+            &fixture.env,
+            &mut fixture.policy,
+            &manifest_bytes,
+            &ed_sig,
+            &bad_ml,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Crypto, InvalidInput)")]
+    fn mldsa65_non_empty_context_signature_traps_fail_closed() {
+        let mut fixture = deterministic_fixture();
+        let raw = fixture.manifest.encode_bytes();
+        let ed_sig = BytesN::from_array(&fixture.env, &fixture.ed_sk.sign(&raw).to_bytes());
+        let wrong_ctx_sig: [u8; MLDSA65_SIG_LEN] = fixture
+            .ml_sk
+            .expanded_key()
+            .sign_deterministic(&raw, b"wrong-context")
+            .expect("deterministic signing with context")
+            .encode()
+            .into();
+        let bad_ml = BytesN::from_array(&fixture.env, &wrong_ctx_sig);
+        let manifest_bytes = Bytes::from_slice(&fixture.env, &raw);
+        let _ = verify_and_record_release(
+            &fixture.env,
+            &mut fixture.policy,
+            &manifest_bytes,
+            &ed_sig,
+            &bad_ml,
+        );
+    }
 }
