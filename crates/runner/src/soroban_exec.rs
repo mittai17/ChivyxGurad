@@ -87,8 +87,16 @@ pub fn execute_demo_target_scenarios(
                 run_negative_upgrade_scenario(spec, baseline_wasm, candidate_wasm)?
             }
             ScenarioKind::UpgradePreservesStateAndEnforcesPostUpgradeInvariants => {
-                run_upgrade_preservation_scenario(spec, baseline_wasm, candidate_wasm)?
+                run_upgrade_preservation_scenario(spec, baseline_wasm, candidate_wasm, 2)?
             }
+            ScenarioKind::StorageStateUpgrade {
+                pre_upgrade_increments,
+            } => run_upgrade_preservation_scenario(
+                spec,
+                baseline_wasm,
+                candidate_wasm,
+                pre_upgrade_increments,
+            )?,
         };
         results.push(outcome);
     }
@@ -466,11 +474,12 @@ fn run_wasm_metadata_scenario(
 
 fn check_single_init(
     wasm: &[u8],
-    version: u32,
     keys: &EphemeralHybridKeys,
 ) -> Result<String, (ScenarioStatus, String)> {
     let env = new_isolated_env();
     let contract_id = env.register(wasm, ());
+    let version = invoke_version(&env, &contract_id)
+        .map_err(|e| (ScenarioStatus::Error, format!("version failed: {e:?}")))?;
 
     if invoke_policy_raw(&env, &contract_id)
         != Err(InvokeError::Contract(GUARD_ERR_NOT_INITIALIZED))
@@ -522,8 +531,8 @@ fn run_initialize_scenario(
     candidate_wasm: &[u8],
 ) -> Result<ScenarioResult, RunnerError> {
     let keys = EphemeralHybridKeys::generate()?;
-    let base_res = check_single_init(baseline_wasm, 1, &keys);
-    let cand_res = check_single_init(candidate_wasm, 2, &keys);
+    let base_res = check_single_init(baseline_wasm, &keys);
+    let cand_res = check_single_init(candidate_wasm, &keys);
 
     let (actual_baseline, base_err) = match base_res {
         Ok(msg) => (msg, None),
@@ -555,18 +564,36 @@ fn run_initialize_scenario(
     })
 }
 
+fn isolated_version(wasm: &[u8]) -> Result<u32, InvokeError> {
+    let env = new_isolated_env();
+    let id = env.register(wasm, ());
+    invoke_version(&env, &id)
+}
+
+/// Reads the contract's `version()` in an isolated host after checking the WASM.
+///
+/// # Errors
+/// Returns an error for invalid metadata or an unsuccessful version call.
+pub fn contract_version(wasm: &[u8]) -> Result<u32, RunnerError> {
+    let metadata = crate::inspect_wasm(wasm)?;
+    if !metadata.spec_functions.contains_key("version")
+        || metadata.protocol_version != Some(crate::EXPECTED_SOROBAN_PROTOCOL_VERSION)
+    {
+        return Err(RunnerError::InvalidInput(
+            "expected Protocol 30 WASM with version()".into(),
+        ));
+    }
+    isolated_version(wasm)
+        .map_err(|e| RunnerError::InvalidInput(format!("version() failed: {e:?}")))
+}
+
 fn run_version_scenario(
     spec: &ScenarioSpec,
     baseline_wasm: &[u8],
     candidate_wasm: &[u8],
 ) -> ScenarioResult {
-    let base_env = new_isolated_env();
-    let base_id = base_env.register(baseline_wasm, ());
-    let base_ver = invoke_version(&base_env, &base_id);
-
-    let cand_env = new_isolated_env();
-    let cand_id = cand_env.register(candidate_wasm, ());
-    let cand_ver = invoke_version(&cand_env, &cand_id);
+    let base_ver = isolated_version(baseline_wasm);
+    let cand_ver = isolated_version(candidate_wasm);
 
     match (base_ver, cand_ver) {
         (Ok(b), Ok(c)) if c > b => ScenarioResult {
@@ -886,12 +913,13 @@ fn check_negative_policy_rejections(
 
 fn check_negative_upgrade_cases(
     wasm: &[u8],
-    version: u32,
     keys: &EphemeralHybridKeys,
 ) -> Result<String, (ScenarioStatus, String)> {
     let env = new_isolated_env();
     let contract_id = env.register(wasm, ());
     let initial_hash = sha256(wasm);
+    let version = invoke_version(&env, &contract_id)
+        .map_err(|e| (ScenarioStatus::Error, format!("version failed: {e:?}")))?;
     if let Err(err) = invoke_initialize(&env, &contract_id, keys, initial_hash, version) {
         return Err((
             ScenarioStatus::Error,
@@ -964,8 +992,8 @@ fn run_negative_upgrade_scenario(
     candidate_wasm: &[u8],
 ) -> Result<ScenarioResult, RunnerError> {
     let keys = EphemeralHybridKeys::generate()?;
-    let base_res = check_negative_upgrade_cases(baseline_wasm, 1, &keys);
-    let cand_res = check_negative_upgrade_cases(candidate_wasm, 2, &keys);
+    let base_res = check_negative_upgrade_cases(baseline_wasm, &keys);
+    let cand_res = check_negative_upgrade_cases(candidate_wasm, &keys);
 
     let (actual_baseline, base_err) = match base_res {
         Ok(msg) => (msg, None),
@@ -1009,8 +1037,8 @@ fn verify_post_upgrade_policy_and_receipt(
             if map_get_u64(env, &map, "last_release_seq") != Ok(1) {
                 failures.push("policy.last_release_seq != 1".to_owned());
             }
-            if map_get_u32(env, &map, "current_version") != Ok(2) {
-                failures.push("policy.current_version != 2".to_owned());
+            if map_get_u32(env, &map, "current_version") != Ok(manifest.target_version) {
+                failures.push("policy version differs from approved version".to_owned());
             }
             if map_get_bytes32(env, &map, "current_wasm_hash") != Ok(candidate_hash.0) {
                 failures.push("policy.current_wasm_hash != candidate_hash".to_owned());
@@ -1039,6 +1067,7 @@ struct SignedApproval<'a> {
     manifest_bytes: &'a Bytes,
     ed_sig: &'a BytesN<64>,
     pq_sig: &'a BytesN<MLDSA65_SIG_LEN>,
+    expected_counter: u64,
 }
 
 fn verify_post_upgrade_contract(
@@ -1055,13 +1084,17 @@ fn verify_post_upgrade_contract(
         failures.push("contract executable mismatch after approve_and_execute".to_owned());
     }
     let post_version = invoke_version(env, contract_id);
-    if post_version != Ok(2) {
-        failures.push(format!("post-upgrade version={post_version:?}, expected 2"));
+    if post_version != Ok(approval.manifest.target_version) {
+        failures.push(format!(
+            "post-upgrade version={post_version:?}, expected {}",
+            approval.manifest.target_version
+        ));
     }
     let post_counter = invoke_counter(env, contract_id);
-    if post_counter != Ok(2) {
+    if post_counter != Ok(approval.expected_counter) {
         failures.push(format!(
-            "persisted counter={post_counter:?}, expected preserved 2"
+            "persisted counter={post_counter:?}, expected preserved {}",
+            approval.expected_counter
         ));
     }
 
@@ -1094,12 +1127,17 @@ fn verify_post_upgrade_contract(
         ));
     }
 
-    let counter_before_auth_inc = invoke_counter(env, contract_id).unwrap_or(0);
+    if invoke_counter(env, contract_id) != Ok(approval.expected_counter) {
+        failures.push("counter changed after replay or unauthorized increment".to_owned());
+    }
     let auth_post = invoke_increment_authorized(env, contract_id, caller);
-    let want_post = counter_before_auth_inc.saturating_add(expected_delta);
-    if auth_post != Ok(want_post) {
+    let want_post = approval.expected_counter.checked_add(expected_delta);
+    if auth_post.ok() != want_post
+        || want_post.is_none()
+        || invoke_counter(env, contract_id).ok() != want_post
+    {
         failures.push(format!(
-            "post-upgrade authorized increment returned {auth_post:?}, expected Ok({want_post})"
+            "post-upgrade authorized increment returned {auth_post:?}, expected counter {want_post:?}"
         ));
     }
 
@@ -1126,37 +1164,89 @@ fn scenario_err(
     }
 }
 
+fn seed_counter(env: &Env, contract: &Address, caller: &Address, count: u64) -> Result<(), String> {
+    for expected in 1..=count {
+        let result = invoke_increment_authorized(env, contract, caller);
+        if result != Ok(expected) {
+            return Err(format!(
+                "baseline increment returned {result:?}, expected {expected}"
+            ));
+        }
+    }
+    let counter = invoke_counter(env, contract);
+    if counter != Ok(count) {
+        return Err(format!(
+            "baseline counter was {counter:?}, expected {count}"
+        ));
+    }
+    Ok(())
+}
+
+fn seed_legacy_policy(env: &Env, contract: &Address) -> Result<(), String> {
+    env.as_contract(contract, || {
+        // Soroban encodes the original single-variant Policy data key as a one-item vector.
+        let key = soroban_sdk::vec![env, Symbol::new(env, "Policy")];
+        let storage = env.storage().instance();
+        let mut map: Map<Symbol, Val> = storage.get(&key).ok_or("baseline policy not found")?;
+        let _ = map.remove(Symbol::new(env, "reviewer_pubkeys"));
+        let _ = map.remove(Symbol::new(env, "reviewer_threshold"));
+        if map.len() != 13 {
+            return Err("fixture cannot produce the historical policy layout".into());
+        }
+        storage.set(&key, &map);
+        Ok(())
+    })
+}
+
+fn scenario_not_run(spec: &ScenarioSpec, detail: String) -> ScenarioResult {
+    scenario_err(spec, "not completed".into(), "not reached".into(), detail)
+}
+
 fn run_upgrade_preservation_scenario(
     spec: &ScenarioSpec,
     baseline_wasm: &[u8],
     candidate_wasm: &[u8],
+    pre_upgrade_increments: u8,
 ) -> Result<ScenarioResult, RunnerError> {
+    if pre_upgrade_increments > crate::spec::MAX_FIXTURE_INCREMENTS {
+        return Ok(scenario_not_run(
+            spec,
+            "storage fixture exceeds baseline increment limit".into(),
+        ));
+    }
     let keys = EphemeralHybridKeys::generate()?;
     let env = new_isolated_env();
     let contract_id = env.register(baseline_wasm, ());
     let baseline_hash = sha256(baseline_wasm);
     let candidate_hash = sha256(candidate_wasm);
 
-    if let Err(err) = invoke_initialize(&env, &contract_id, &keys, baseline_hash, 1) {
-        return Ok(scenario_err(
+    let (Ok(current), Ok(next)) = (
+        invoke_version(&env, &contract_id),
+        isolated_version(candidate_wasm),
+    ) else {
+        return Ok(scenario_not_run(
             spec,
-            format!("initialize failed: {err:?}"),
-            "not reached".to_owned(),
+            "could not read both versions".into(),
+        ));
+    };
+    if let Err(err) = invoke_initialize(&env, &contract_id, &keys, baseline_hash, current) {
+        return Ok(scenario_not_run(
+            spec,
             format!("baseline initialize failed: {err:?}"),
         ));
     }
+    if matches!(spec.kind, ScenarioKind::StorageStateUpgrade { .. })
+        && let Err(detail) = seed_legacy_policy(&env, &contract_id)
+    {
+        return Ok(scenario_not_run(spec, detail));
+    }
 
     let caller = Address::generate(&env);
-    let pre_1 = invoke_increment_authorized(&env, &contract_id, &caller);
-    let pre_2 = invoke_increment_authorized(&env, &contract_id, &caller);
-    if pre_1 != Ok(1) || pre_2 != Ok(2) {
-        return Ok(scenario_err(
-            spec,
-            format!("pre-upgrade increments=[{pre_1:?}, {pre_2:?}]"),
-            "not reached".to_owned(),
-            "baseline pre-upgrade increments did not produce [1, 2]".to_owned(),
-        ));
+    let expected_counter = u64::from(pre_upgrade_increments);
+    if let Err(detail) = seed_counter(&env, &contract_id, &caller, expected_counter) {
+        return Ok(scenario_not_run(spec, detail));
     }
+    let actual_baseline = format!("version={current} counter={expected_counter} before upgrade");
 
     let uploaded_hash = env
         .deployer()
@@ -1164,14 +1254,20 @@ fn run_upgrade_preservation_scenario(
     if uploaded_hash.to_array() != candidate_hash.0 {
         return Ok(scenario_err(
             spec,
-            "pre-upgrade counter=2".to_owned(),
+            actual_baseline,
             "uploaded WASM hash mismatch".to_owned(),
             "Soroban host upload_contract_wasm hash differed from sha256".to_owned(),
         ));
     }
 
-    let manifest =
-        build_upgrade_manifest(&env, &contract_id, baseline_hash, candidate_hash, 2, &keys)?;
+    let manifest = build_upgrade_manifest(
+        &env,
+        &contract_id,
+        baseline_hash,
+        candidate_hash,
+        next,
+        &keys,
+    )?;
     let (manifest_bytes, ed_sig, pq_sig) = keys.sign_manifest(&env, &manifest)?;
 
     if let Err(err) =
@@ -1181,7 +1277,7 @@ fn run_upgrade_preservation_scenario(
             id: spec.id.clone(),
             description: spec.description.clone(),
             expected: spec.expected.clone(),
-            actual_baseline: "pre-upgrade counter=2".to_owned(),
+            actual_baseline,
             actual_candidate: format!("approve_and_execute failed: {err:?}"),
             status: ScenarioStatus::Fail,
             detail: Some(format!("real hybrid upgrade failed: {err:?}")),
@@ -1193,6 +1289,7 @@ fn run_upgrade_preservation_scenario(
         manifest_bytes: &manifest_bytes,
         ed_sig: &ed_sig,
         pq_sig: &pq_sig,
+        expected_counter,
     };
     let (actual_candidate, failures) = verify_post_upgrade_contract(
         &env,
@@ -1203,19 +1300,17 @@ fn run_upgrade_preservation_scenario(
         spec.expected_delta,
     );
 
-    let (status, detail) = if failures.is_empty() {
-        (ScenarioStatus::Pass, None)
-    } else {
-        (ScenarioStatus::Fail, Some(failures.join("; ")))
-    };
-
     Ok(ScenarioResult {
         id: spec.id.clone(),
         description: spec.description.clone(),
         expected: spec.expected.clone(),
-        actual_baseline: "version=1 counter=2 before upgrade".to_owned(),
+        actual_baseline,
         actual_candidate,
-        status,
-        detail,
+        status: if failures.is_empty() {
+            ScenarioStatus::Pass
+        } else {
+            ScenarioStatus::Fail
+        },
+        detail: (!failures.is_empty()).then(|| failures.join("; ")),
     })
 }

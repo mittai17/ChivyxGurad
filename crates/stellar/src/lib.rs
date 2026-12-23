@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod error;
+pub mod event_index;
 pub mod network;
 pub mod runner;
 pub mod types;

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chivyxgurad_crypto::{Ed25519SigningKey, MlDsa65SigningKey, compute_network_id, sha256};
 use chivyxgurad_evidence::metadata::METADATA_SCHEMA_VERSION;
+use chivyxgurad_evidence::metadata::{PolicyAuthorization, ReplacementKeys, ReviewerApproval};
 use chivyxgurad_evidence::packet::{
     FILE_BUILD_INFO, FILE_CANDIDATE_WASM, FILE_CLASSICAL_SIG, FILE_MANIFEST_BIN,
     FILE_POLICY_PUBLIC, FILE_PQ_SIG, FILE_RECEIPT, FILE_REPORT_JSON,
@@ -184,6 +185,8 @@ fn build_synthetic_fixture(label: &str, verdict: EvidenceVerdict) -> SyntheticFi
         current_wasm_hash: prev_wasm.0,
         current_version: 1,
         frozen: false,
+        reviewer_pubkeys: Vec::new(),
+        reviewer_threshold: 0,
     };
 
     let mut packet = ReleasePacket::from_manifest(manifest);
@@ -203,13 +206,25 @@ fn build_synthetic_fixture(label: &str, verdict: EvidenceVerdict) -> SyntheticFi
     }
 }
 
-fn matching_tx_outcome(wasm_hash: Digest32) -> TxOutcome {
+fn matching_tx_outcome(fixture: &SyntheticFixture) -> TxOutcome {
+    let manifest = &fixture.packet.manifest;
+    let digest = hex::encode(sha256(&fixture.packet.manifest_bytes).0);
     TxOutcome {
         tx_hash: "ab".repeat(32),
         ledger: Some(123_456),
         final_status: TxFinalStatus::Success,
-        events: vec!["ReleaseExecuted".to_owned()],
-        observed_wasm_hash: Some(wasm_hash),
+        events: vec![
+            serde_json::json!({
+                "contract_id": stellar_strkey::Contract(manifest.target_contract_id.0).to_string().as_str(),
+                "type":"contract",
+                "body":{"v0":{
+                    "topics":[{"symbol":"release_executed"},{"u64":manifest.release_seq}],
+                    "data":{"map":[{"key":{"symbol":"manifest_digest"},"val":{"bytes":digest}}]}
+                }}
+            })
+            .to_string(),
+        ],
+        observed_wasm_hash: Some(fixture.wasm_hash),
     }
 }
 
@@ -255,6 +270,8 @@ fn golden_test_vectors_verify_signatures_and_policy_but_stay_incomplete_without_
         current_wasm_hash: manifest.expected_prev_wasm_hash.0,
         current_version: manifest.target_version - 1,
         frozen: false,
+        reviewer_pubkeys: Vec::new(),
+        reviewer_threshold: 0,
     };
 
     let tmp = TempPacketDir::new("golden");
@@ -304,7 +321,7 @@ fn valid_synthetic_packet_is_ready_offline_and_verified_with_matching_tx_outcome
     assert_eq!(no_receipt.overall_status, ReleaseStatus::Ready);
     assert!(!no_receipt.is_verified);
 
-    let outcome = matching_tx_outcome(fixture.wasm_hash);
+    let outcome = matching_tx_outcome(&fixture);
     let verified =
         verify_packet_with_receipt(tmp.path(), Some(&outcome)).expect("with matching TxOutcome");
     assert!(
@@ -315,6 +332,48 @@ fn valid_synthetic_packet_is_ready_offline_and_verified_with_matching_tx_outcome
     );
     assert_eq!(verified.overall_status, ReleaseStatus::Verified);
     assert!(verified.is_verified);
+}
+
+#[test]
+fn verifier_requires_transaction_bound_execution_evidence() {
+    let fixture = build_synthetic_fixture("event-required", EvidenceVerdict::Passed);
+    let tmp = TempPacketDir::new("event-required");
+    fixture
+        .packet
+        .write_to_dir(tmp.path())
+        .expect("write fixture");
+
+    let mut no_event = matching_tx_outcome(&fixture);
+    no_event.events.clear();
+    let mut wrong_contract = matching_tx_outcome(&fixture);
+    let mut event: serde_json::Value =
+        serde_json::from_str(&wrong_contract.events[0]).expect("decode fixture event");
+    event["contract_id"] = stellar_strkey::Contract([0x99; 32])
+        .to_string()
+        .as_str()
+        .into();
+    wrong_contract.events = vec![event.to_string()];
+    let mut wrong_manifest = matching_tx_outcome(&fixture);
+    let mut event: serde_json::Value =
+        serde_json::from_str(&wrong_manifest.events[0]).expect("decode fixture event");
+    event["body"]["v0"]["data"]["map"][0]["val"]["bytes"] = "00".repeat(32).into();
+    wrong_manifest.events = vec![event.to_string()];
+    let mut expired = matching_tx_outcome(&fixture);
+    expired.ledger = Some(fixture.packet.manifest.expires_at_ledger + 1);
+    for outcome in [no_event, wrong_contract, wrong_manifest, expired] {
+        let report =
+            verify_packet_with_receipt(tmp.path(), Some(&outcome)).expect("verify fixture");
+        assert_eq!(
+            report.ledger_receipt.status,
+            CheckStatus::Fail,
+            "{outcome:?}"
+        );
+        assert_eq!(report.overall_status, ReleaseStatus::Rejected);
+        assert!(
+            !report.is_verified,
+            "missing execution evidence cannot verify"
+        );
+    }
 }
 
 #[test]
@@ -348,7 +407,7 @@ fn offline_packet_with_stored_verified_receipt_never_claims_verified() {
     assert_eq!(offline.overall_status, ReleaseStatus::Executed);
     assert!(!offline.is_verified);
 
-    let outcome = matching_tx_outcome(fixture.wasm_hash);
+    let outcome = matching_tx_outcome(&fixture);
     let verified =
         verify_packet_with_receipt(tmp.path(), Some(&outcome)).expect("live receipt verification");
     assert_eq!(verified.overall_status, ReleaseStatus::Verified);
@@ -404,15 +463,41 @@ fn fail_closed_on_flipped_wasm_byte() {
         .write_to_dir(tmp.path())
         .expect("write packet");
 
+    let outcome = matching_tx_outcome(&fixture);
     let mut wasm = fixture.packet.candidate_wasm.expect("wasm");
     wasm[0] ^= 0x01;
     fs::write(tmp.path().join(FILE_CANDIDATE_WASM), &wasm).expect("write tampered wasm");
 
-    let outcome = matching_tx_outcome(fixture.wasm_hash);
     let report = verify_packet_with_receipt(tmp.path(), Some(&outcome)).expect("verify tampered");
     assert_eq!(report.wasm_digest.status, CheckStatus::Fail);
     assert_eq!(report.overall_status, ReleaseStatus::Rejected);
     assert!(!report.is_verified);
+}
+
+#[test]
+fn signed_report_must_cover_the_approved_baseline_and_have_scenarios() {
+    for case in ["wrong-baseline", "empty"] {
+        let mut fixture = build_synthetic_fixture(case, EvidenceVerdict::Passed);
+        let packet = &mut fixture.packet;
+        let report = packet.report.as_mut().expect("fixture report");
+        if case == "empty" {
+            report.scenarios.clear();
+        } else {
+            report.baseline_wasm_hash[0] ^= 1;
+        }
+        packet.report_bytes = Some(report.to_canonical_json().expect("report"));
+        packet.manifest.report_hash = report.compute_report_hash().expect("digest");
+        packet.manifest_bytes = packet.manifest.encode_bytes();
+        packet.classical_signature = Some(fixture.ed_sk.sign(&packet.manifest_bytes));
+        packet.pq_signature = Some(fixture.pq_sk.sign(&packet.manifest_bytes).expect("sign"));
+        let dir = TempPacketDir::new(case);
+        packet.write_to_dir(dir.path()).expect("packet");
+        let result = verify_packet_offline(dir.path()).expect("verification");
+        assert_eq!(result.classical_signature.status, CheckStatus::Pass);
+        assert_eq!(result.pq_signature.status, CheckStatus::Pass);
+        assert_eq!(result.report_digest.status, CheckStatus::Fail);
+        assert_eq!(result.overall_status, ReleaseStatus::Rejected);
+    }
 }
 
 #[test]
@@ -447,11 +532,9 @@ fn fail_closed_on_tampered_report_json_variants() {
         .packet
         .write_to_dir(tmp_fail.path())
         .expect("write failed tests packet");
-    let r3 = verify_packet_with_receipt(
-        tmp_fail.path(),
-        Some(&matching_tx_outcome(failed_fixture.wasm_hash)),
-    )
-    .expect("verify failed tests packet");
+    let r3 =
+        verify_packet_with_receipt(tmp_fail.path(), Some(&matching_tx_outcome(&failed_fixture)))
+            .expect("verify failed tests packet");
     assert_eq!(r3.report_digest.status, CheckStatus::Fail);
     assert_eq!(r3.overall_status, ReleaseStatus::TestsFailed);
     assert!(!r3.is_verified);
@@ -460,7 +543,7 @@ fn fail_closed_on_tampered_report_json_variants() {
 #[test]
 fn fail_closed_on_bad_classical_and_pq_signatures() {
     let fixture = build_synthetic_fixture("bad-sigs", EvidenceVerdict::Passed);
-    let outcome = matching_tx_outcome(fixture.wasm_hash);
+    let outcome = matching_tx_outcome(&fixture);
 
     // Bad Ed25519 signature byte.
     let tmp_ed = TempPacketDir::new("bad-ed-sig");
@@ -520,7 +603,7 @@ fn fail_closed_on_policy_binding_and_key_id_mismatches() {
         .as_ref()
         .expect("policy")
         .clone();
-    let outcome = matching_tx_outcome(fixture.wasm_hash);
+    let outcome = matching_tx_outcome(&fixture);
 
     // Helper to test mutated policy-public.json.
     let check_bad_policy = |label: &str, mutate: &dyn Fn(&mut PolicyPublic)| {
@@ -592,7 +675,7 @@ fn fail_closed_on_tx_outcome_and_receipt_mismatches() {
         .expect("write packet");
 
     // 1. Failed TxOutcome.
-    let mut failed_tx = matching_tx_outcome(fixture.wasm_hash);
+    let mut failed_tx = matching_tx_outcome(&fixture);
     failed_tx.final_status = TxFinalStatus::Failed;
     let r_fail = verify_packet_with_receipt(tmp.path(), Some(&failed_tx)).expect("failed tx");
     assert_eq!(r_fail.ledger_receipt.status, CheckStatus::Fail);
@@ -600,7 +683,8 @@ fn fail_closed_on_tx_outcome_and_receipt_mismatches() {
     assert!(!r_fail.is_verified);
 
     // 2. Mismatched observed_wasm_hash.
-    let mut wrong_wasm_tx = matching_tx_outcome(Digest32([0xEE; 32]));
+    let mut wrong_wasm_tx = matching_tx_outcome(&fixture);
+    wrong_wasm_tx.observed_wasm_hash = Some(Digest32([0xEE; 32]));
     let r_wasm = verify_packet_with_receipt(tmp.path(), Some(&wrong_wasm_tx)).expect("wrong wasm");
     assert_eq!(r_wasm.ledger_receipt.status, CheckStatus::Fail);
     assert_eq!(r_wasm.overall_status, ReleaseStatus::Rejected);
@@ -623,7 +707,7 @@ fn fail_closed_on_tx_outcome_and_receipt_mismatches() {
     assert!(!r_zero_ledger.is_verified);
 
     // 5. Missing observed_wasm_hash -> Executed (never Verified!).
-    let mut no_obs = matching_tx_outcome(fixture.wasm_hash);
+    let mut no_obs = matching_tx_outcome(&fixture);
     no_obs.observed_wasm_hash = None;
     let r_no_obs =
         verify_packet_with_receipt(tmp.path(), Some(&no_obs)).expect("missing observed hash");
@@ -687,6 +771,11 @@ fn fail_closed_on_missing_dir_oversized_file_and_tampered_build_info() {
     assert_eq!(r_bi.overall_status, ReleaseStatus::Rejected);
     assert!(!r_bi.is_verified);
 
+    fs::remove_file(tmp.path().join(FILE_BUILD_INFO)).expect("remove signed build info");
+    let missing = verify_packet_offline(tmp.path()).expect("missing build info");
+    assert_eq!(missing.wasm_digest.status, CheckStatus::Fail);
+    assert_eq!(missing.overall_status, ReleaseStatus::Rejected);
+
     // Oversized candidate.wasm (> 2 MiB) -> Err(VerifierError::Evidence(FileTooLarge)).
     let oversized = vec![0_u8; chivyxgurad_evidence::MAX_WASM_BYTES + 1];
     fs::write(tmp.path().join(FILE_CANDIDATE_WASM), oversized).expect("write oversized wasm");
@@ -701,4 +790,102 @@ fn fail_closed_on_missing_dir_oversized_file_and_tampered_build_info() {
         fixture.ed_sk.key_id(),
         fixture.pq_sk.key_id(),
     );
+}
+
+#[test]
+fn verifies_signed_policy_transitions_and_requires_independent_review() {
+    let mut fixture = build_synthetic_fixture("policy-transitions", EvidenceVerdict::Passed);
+    let reviewer = Ed25519SigningKey::try_generate().expect("reviewer key");
+    let replacement_ed = Ed25519SigningKey::try_generate().expect("replacement classical key");
+    let replacement_pq = MlDsa65SigningKey::try_generate().expect("replacement PQ key");
+    let mut policy = fixture.packet.policy_public.take().expect("sample policy");
+    policy.reviewer_pubkeys = vec![reviewer.verifying_key_bytes()];
+    policy.reviewer_threshold = 1;
+    for operation in [
+        OperationKind::PolicyFreeze,
+        OperationKind::PolicyUnfreeze,
+        OperationKind::KeyRotation,
+    ] {
+        policy.frozen = operation == OperationKind::PolicyUnfreeze;
+        let mut manifest = fixture.packet.manifest;
+        manifest.operation = operation;
+        manifest.build_commitment = Digest32::zero();
+        manifest.new_wasm_hash = manifest.expected_prev_wasm_hash;
+        manifest.target_version = policy.current_version;
+        let replacement_keys = (operation == OperationKind::KeyRotation).then(|| ReplacementKeys {
+            classical_pubkey: replacement_ed.verifying_key_bytes(),
+            pq_pubkey: replacement_pq.verifying_key_bytes(),
+            classical_role: policy.classical_role,
+            pq_role: policy.pq_role,
+        });
+        manifest.report_hash = replacement_keys
+            .as_ref()
+            .map_or_else(Digest32::zero, |keys| {
+                chivyxgurad_crypto::compute_key_rotation_commitment(
+                    &keys.classical_pubkey,
+                    &keys.pq_pubkey,
+                    keys.classical_role,
+                    keys.pq_role,
+                    manifest.policy_epoch + 1,
+                )
+            });
+        let mut packet = ReleasePacket::from_manifest(manifest);
+        packet.policy_public = Some(policy.clone());
+        packet.classical_signature = Some(fixture.ed_sk.sign(&packet.manifest_bytes));
+        packet.pq_signature = Some(
+            fixture
+                .pq_sk
+                .sign(&packet.manifest_bytes)
+                .expect("PQ approval"),
+        );
+        let message =
+            chivyxgurad_crypto::compute_reviewer_attestation_message(&packet.manifest_bytes);
+        let valid = ReviewerApproval {
+            reviewer_index: 0,
+            signature_hex: hex::encode(reviewer.sign(&message)),
+        };
+        let mut authorization = PolicyAuthorization {
+            schema_version: METADATA_SCHEMA_VERSION,
+            reviewers: vec![valid.clone()],
+            replacement_keys,
+        };
+        let tmp = TempPacketDir::new("policy-transition");
+        packet.policy_authorization = Some(authorization.clone());
+        packet
+            .write_to_dir(tmp.path())
+            .expect("write signed policy packet");
+        let report = verify_packet_offline(tmp.path()).expect("verify signed transition");
+        assert_eq!(
+            report.overall_status,
+            ReleaseStatus::Ready,
+            "{operation:?}: {report:?}"
+        );
+        assert!(
+            !report.is_verified,
+            "offline report claimed ledger verification"
+        );
+
+        authorization.reviewers.push(valid);
+        packet.policy_authorization = Some(authorization.clone());
+        packet
+            .write_to_dir(tmp.path())
+            .expect("write duplicate review");
+        assert_eq!(
+            verify_packet_offline(tmp.path())
+                .expect("duplicate review")
+                .overall_status,
+            ReleaseStatus::Rejected
+        );
+        authorization.reviewers.clear();
+        packet.policy_authorization = Some(authorization);
+        packet
+            .write_to_dir(tmp.path())
+            .expect("write missing review");
+        assert_eq!(
+            verify_packet_offline(tmp.path())
+                .expect("missing review")
+                .overall_status,
+            ReleaseStatus::Rejected
+        );
+    }
 }

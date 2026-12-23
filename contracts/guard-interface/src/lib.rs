@@ -3,10 +3,14 @@
 #![no_std]
 
 use chivyxgurad_protocol::{
-    EvidenceVerdict, KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1, MLDSA65_PUBKEY_LEN,
-    MLDSA65_SIG_LEN, OperationKind, RELEASE_MANIFEST_V1_LEN, ReleaseManifestV1,
+    Digest32, EvidenceVerdict, KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1,
+    KEY_ROTATION_COMMITMENT_DOMAIN_V1, MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN, OperationKind,
+    RELEASE_MANIFEST_V1_LEN, REVIEW_ATTESTATION_DOMAIN_V1, ReleaseManifestV1, SignerRole,
 };
-use soroban_sdk::{Address, Bytes, BytesN, Env, contracterror, contracttype, xdr::ToXdr};
+use soroban_sdk::{
+    Address, Bytes, BytesN, Env, IntoVal, Map, Symbol, TryFromVal, Val, Vec, contracterror,
+    contracttype, xdr::ToXdr,
+};
 
 /// Ledger count in one day (~5 seconds per ledger).
 pub const DAY_IN_LEDGERS: u32 = 17_280;
@@ -16,6 +20,33 @@ pub const TTL_BUMP_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 
 /// Instance and persistent storage TTL extension target (120 days).
 pub const TTL_BUMP_TO: u32 = 120 * DAY_IN_LEDGERS;
+
+/// Maximum number of pinned independent reviewer keys supported by a policy.
+pub const MAX_REVIEWERS: usize = 8;
+
+/// Initial independent reviewer policy passed to the contract initializer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerConfig {
+    /// Pinned Ed25519 reviewer keys in index order.
+    pub pubkeys: Vec<BytesN<32>>,
+    /// Number of distinct approvals required.
+    pub threshold: u32,
+}
+
+/// Proposed replacement hybrid signer set for an authenticated rotation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationKeys {
+    /// Replacement Ed25519 public key.
+    pub classical_pubkey: BytesN<32>,
+    /// Replacement ML-DSA-65 public key.
+    pub pq_pubkey: BytesN<MLDSA65_PUBKEY_LEN>,
+    /// New classical signer role code.
+    pub classical_role: u32,
+    /// New post-quantum signer role code.
+    pub pq_role: u32,
+}
 
 /// Errors returned by the hybrid release authorization guard.
 #[contracterror]
@@ -52,6 +83,12 @@ pub enum GuardError {
     InvalidVerdict = 12,
     /// Signer key ID or role does not match pinned policy keys.
     SignerMismatch = 13,
+    /// Key rotation commitment, replacement keys, roles, or epoch are invalid.
+    InvalidRotation = 14,
+    /// Freeze or unfreeze transition is invalid for the current policy state.
+    InvalidPolicyTransition = 15,
+    /// Independent reviewer configuration or threshold attestations are invalid.
+    InvalidReviewerAttestation = 16,
 }
 
 /// On-chain pinned hybrid authorization policy and upgrade state.
@@ -84,6 +121,41 @@ pub struct PolicyConfig {
     pub current_version: u32,
     /// Whether releases are currently frozen.
     pub frozen: bool,
+    /// Pinned independent reviewer Ed25519 public keys (bounded by [`MAX_REVIEWERS`]).
+    pub reviewer_pubkeys: Vec<BytesN<32>>,
+    /// Minimum number of distinct independent reviewer attestations required (`0` disables).
+    pub reviewer_threshold: u32,
+}
+
+/// Decodes current or pre-reviewer Policy storage without changing any hybrid policy fields.
+///
+/// An exact legacy layout has no reviewer keys or threshold; it defaults to an empty reviewer
+/// policy and is rewritten in the current layout only on the next accepted policy mutation.
+///
+/// # Errors
+///
+/// Returns [`GuardError::StateMismatch`] on an invalid or partially populated policy map.
+pub fn decode_stored_policy(env: &Env, raw: &Val) -> Result<PolicyConfig, GuardError> {
+    let mut map =
+        Map::<Symbol, Val>::try_from_val(env, raw).map_err(|_| GuardError::StateMismatch)?;
+    let keys = Symbol::new(env, "reviewer_pubkeys");
+    let threshold = Symbol::new(env, "reviewer_threshold");
+    if map.len() == 13 && !map.contains_key(keys.clone()) && !map.contains_key(threshold.clone()) {
+        map.set(keys, Vec::<BytesN<32>>::new(env).into_val(env));
+        map.set(threshold, 0_u32.into_val(env));
+    }
+    let mapped: Val = map.into_val(env);
+    PolicyConfig::try_from_val(env, &mapped).map_err(|_| GuardError::StateMismatch)
+}
+
+/// One independent reviewer Ed25519 attestation over a manifest digest.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewerAttestation {
+    /// Zero-based index into [`PolicyConfig::reviewer_pubkeys`].
+    pub reviewer_index: u32,
+    /// Ed25519 signature over the domain-separated reviewer attestation message.
+    pub signature: BytesN<64>,
 }
 
 /// Bounded on-chain receipt emitted and stored for an authorized release.
@@ -118,6 +190,78 @@ pub fn compute_mldsa65_key_id(env: &Env, pubkey: &BytesN<MLDSA65_PUBKEY_LEN>) ->
     let mut preimage = Bytes::from_slice(env, KEY_ID_MLDSA65_DOMAIN_V1);
     preimage.append(&Bytes::from_slice(env, &pubkey.to_array()));
     env.crypto().sha256(&preimage).into()
+}
+
+/// Computes the P1 key-rotation commitment binding replacement keys, roles, and new epoch.
+pub fn compute_key_rotation_commitment(
+    env: &Env,
+    new_classical_pubkey: &BytesN<32>,
+    new_pq_pubkey: &BytesN<MLDSA65_PUBKEY_LEN>,
+    new_classical_role: u32,
+    new_pq_role: u32,
+    new_policy_epoch: u64,
+) -> BytesN<32> {
+    let mut preimage = Bytes::from_slice(env, KEY_ROTATION_COMMITMENT_DOMAIN_V1);
+    preimage.append(&Bytes::from_slice(env, &new_classical_pubkey.to_array()));
+    preimage.append(&Bytes::from_slice(env, &new_pq_pubkey.to_array()));
+    preimage.append(&Bytes::from_slice(env, &new_classical_role.to_be_bytes()));
+    preimage.append(&Bytes::from_slice(env, &new_pq_role.to_be_bytes()));
+    preimage.append(&Bytes::from_slice(env, &new_policy_epoch.to_be_bytes()));
+    env.crypto().sha256(&preimage).into()
+}
+
+/// Computes the domain-separated reviewer attestation message over a manifest digest.
+pub fn compute_reviewer_attestation_message(env: &Env, manifest_digest: &BytesN<32>) -> Bytes {
+    let mut message = Bytes::from_slice(env, REVIEW_ATTESTATION_DOMAIN_V1);
+    message.append(&Bytes::from_slice(env, &manifest_digest.to_array()));
+    message
+}
+
+/// Validates a reviewer key count and threshold configuration.
+///
+/// # Errors
+///
+/// Returns [`GuardError::InvalidReviewerAttestation`] if the key count exceeds
+/// [`MAX_REVIEWERS`] or a nonzero threshold exceeds the available reviewer key count.
+pub fn validate_reviewer_config(reviewer_count: u32, threshold: u32) -> Result<(), GuardError> {
+    if usize::try_from(reviewer_count).map_or(true, |count| count > MAX_REVIEWERS)
+        || threshold > reviewer_count
+    {
+        return Err(GuardError::InvalidReviewerAttestation);
+    }
+    Ok(())
+}
+
+/// Validates bounded, distinct independent reviewer public keys and threshold.
+///
+/// # Errors
+///
+/// Returns [`GuardError::InvalidReviewerAttestation`] if the count/threshold is invalid
+/// or a reviewer key repeats another reviewer key or the classical approval key.
+pub fn validate_reviewer_pubkeys(
+    reviewer_pubkeys: &Vec<BytesN<32>>,
+    threshold: u32,
+    classical_pubkey: &BytesN<32>,
+) -> Result<(), GuardError> {
+    validate_reviewer_config(reviewer_pubkeys.len(), threshold)?;
+    let len = reviewer_pubkeys.len();
+    for i in 0..len {
+        let left = reviewer_pubkeys
+            .get(i)
+            .ok_or(GuardError::InvalidReviewerAttestation)?;
+        if &left == classical_pubkey {
+            return Err(GuardError::InvalidReviewerAttestation);
+        }
+        for j in (i + 1)..len {
+            let right = reviewer_pubkeys
+                .get(j)
+                .ok_or(GuardError::InvalidReviewerAttestation)?;
+            if left == right {
+                return Err(GuardError::InvalidReviewerAttestation);
+            }
+        }
+    }
+    Ok(())
 }
 
 const RELEASE_MANIFEST_V1_LEN_U32: u32 = 340;
@@ -186,19 +330,173 @@ pub fn verify_hybrid_signatures(
         .ml_dsa_65_verify(&policy.pq_pubkey, manifest_bytes, pq_sig, &empty_ctx);
 }
 
-/// Validates every fail-closed release policy check, verifies hybrid Ed25519 + ML-DSA-65
-/// signatures, and advances `policy` state in place.
+/// Verifies configured independent reviewer threshold attestations over the manifest digest.
 ///
-/// In P0 (`docs/protocol.md`), only [`EvidenceVerdict::Passed`] is accepted for
-/// [`OperationKind::ContractUpgrade`]; [`EvidenceVerdict::PassedWithWarnings`],
-/// [`EvidenceVerdict::Failed`], and [`EvidenceVerdict::Incomplete`] fail closed with
-/// [`GuardError::InvalidVerdict`].
+/// # Errors
+///
+/// Returns [`GuardError::InvalidReviewerAttestation`] if the configured threshold is invalid,
+/// attesting indices are out of range or duplicated, or fewer than `reviewer_threshold`
+/// distinct valid attestations are supplied.
+///
+/// # Panics
+///
+/// Traps in the Soroban host if an Ed25519 reviewer signature is invalid.
+pub fn verify_reviewer_attestations(
+    env: &Env,
+    policy: &PolicyConfig,
+    manifest_bytes: &Bytes,
+    attestations: &Vec<ReviewerAttestation>,
+) -> Result<(), GuardError> {
+    validate_reviewer_pubkeys(
+        &policy.reviewer_pubkeys,
+        policy.reviewer_threshold,
+        &policy.classical_pubkey,
+    )?;
+    let reviewer_count = policy.reviewer_pubkeys.len();
+    if attestations.len() > reviewer_count {
+        return Err(GuardError::InvalidReviewerAttestation);
+    }
+    if policy.reviewer_threshold == 0 && attestations.is_empty() {
+        return Ok(());
+    }
+    let manifest_digest: BytesN<32> = env.crypto().sha256(manifest_bytes).into();
+    let message = compute_reviewer_attestation_message(env, &manifest_digest);
+    let mut seen = [false; MAX_REVIEWERS];
+    let mut valid: u32 = 0;
+    for attestation in attestations.iter() {
+        let index = attestation.reviewer_index;
+        if index >= reviewer_count {
+            return Err(GuardError::InvalidReviewerAttestation);
+        }
+        let slot = usize::try_from(index).map_err(|_| GuardError::InvalidReviewerAttestation)?;
+        let seen_slot = seen
+            .get_mut(slot)
+            .ok_or(GuardError::InvalidReviewerAttestation)?;
+        if *seen_slot {
+            return Err(GuardError::InvalidReviewerAttestation);
+        }
+        *seen_slot = true;
+        let pubkey = policy
+            .reviewer_pubkeys
+            .get(index)
+            .ok_or(GuardError::InvalidReviewerAttestation)?;
+        env.crypto()
+            .ed25519_verify(&pubkey, &message, &attestation.signature);
+        valid = valid
+            .checked_add(1)
+            .ok_or(GuardError::InvalidReviewerAttestation)?;
+    }
+    if valid < policy.reviewer_threshold {
+        return Err(GuardError::InvalidReviewerAttestation);
+    }
+    Ok(())
+}
+
+fn verify_common_fields(
+    env: &Env,
+    policy: &PolicyConfig,
+    manifest: &ReleaseManifestV1,
+) -> Result<(), GuardError> {
+    if manifest.network_id.as_bytes() != &env.ledger().network_id().to_array() {
+        return Err(GuardError::NetworkMismatch);
+    }
+    if manifest.gate_contract_id.as_bytes() != &policy.gate_contract_id.to_array()
+        || manifest.target_contract_id.as_bytes() != &policy.target_contract_id.to_array()
+    {
+        return Err(GuardError::TargetMismatch);
+    }
+    if policy.policy_epoch == 0 || manifest.policy_epoch != policy.policy_epoch {
+        return Err(GuardError::PolicyEpochMismatch);
+    }
+    let Some(expected_seq) = policy.last_release_seq.checked_add(1) else {
+        return Err(GuardError::StaleSequence);
+    };
+    if manifest.release_seq != expected_seq {
+        return Err(GuardError::StaleSequence);
+    }
+    if manifest.expires_at_ledger < env.ledger().sequence() {
+        return Err(GuardError::ExpiredProposal);
+    }
+    if manifest.verdict != EvidenceVerdict::Passed {
+        return Err(GuardError::InvalidVerdict);
+    }
+    Ok(())
+}
+
+fn verify_signer_binding_and_signatures(
+    env: &Env,
+    policy: &PolicyConfig,
+    manifest_bytes: &Bytes,
+    manifest: &ReleaseManifestV1,
+    classical_sig: &BytesN<64>,
+    pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+    reviewer_attestations: &Vec<ReviewerAttestation>,
+) -> Result<(), GuardError> {
+    let derived_classical_id = compute_ed25519_key_id(env, &policy.classical_pubkey);
+    let derived_pq_id = compute_mldsa65_key_id(env, &policy.pq_pubkey);
+    if derived_classical_id != policy.classical_key_id
+        || derived_pq_id != policy.pq_key_id
+        || manifest.classical_key_id.as_bytes() != &policy.classical_key_id.to_array()
+        || u32::from(manifest.classical_role.to_u8()) != policy.classical_role
+        || manifest.pq_key_id.as_bytes() != &policy.pq_key_id.to_array()
+        || u32::from(manifest.pq_role.to_u8()) != policy.pq_role
+    {
+        return Err(GuardError::SignerMismatch);
+    }
+    verify_hybrid_signatures(env, policy, manifest_bytes, classical_sig, pq_sig);
+    verify_reviewer_attestations(env, policy, manifest_bytes, reviewer_attestations)
+}
+
+fn decode_authorized_manifest(
+    env: &Env,
+    policy: &PolicyConfig,
+    manifest_bytes: &Bytes,
+) -> Result<ReleaseManifestV1, GuardError> {
+    if policy.frozen {
+        match decode_manifest(manifest_bytes) {
+            Ok(manifest) if manifest.operation == OperationKind::PolicyUnfreeze => {}
+            _ => return Err(GuardError::PolicyFrozen),
+        }
+    }
+    let manifest = decode_manifest(manifest_bytes)?;
+    if !matches!(
+        manifest.operation,
+        OperationKind::ContractUpgrade
+            | OperationKind::KeyRotation
+            | OperationKind::PolicyFreeze
+            | OperationKind::PolicyUnfreeze
+    ) {
+        return Err(GuardError::UnsupportedOperation);
+    }
+    verify_common_fields(env, policy, &manifest)?;
+    Ok(manifest)
+}
+
+fn verify_unchanged_executable_state(
+    policy: &PolicyConfig,
+    manifest: &ReleaseManifestV1,
+) -> Result<(), GuardError> {
+    if manifest.expected_prev_wasm_hash.as_bytes() != &policy.current_wasm_hash.to_array()
+        || manifest.new_wasm_hash.as_bytes() != &policy.current_wasm_hash.to_array()
+        || manifest.target_version != policy.current_version
+    {
+        return Err(GuardError::StateMismatch);
+    }
+    Ok(())
+}
+
+/// Validates every fail-closed P0 release policy check and hybrid signature, and advances
+/// `policy` state in place for an authorized upgrade, freeze, or unfreeze.
+///
+/// This wrapper uses an empty reviewer attestation vector; policies with a nonzero reviewer
+/// threshold require [`verify_and_record_release_with_attestations`].
 ///
 /// # Errors
 ///
 /// Returns a [`GuardError`] if the policy is frozen, manifest decoding fails, any
-/// binding/state/sequence/epoch/expiry/verdict/signer check fails, or `last_release_seq`
-/// would overflow.
+/// binding/state/sequence/epoch/expiry/verdict/signer/reviewer check fails, or the operation
+/// is unsupported. Entrypoints dedicated to one operation must check the returned operation
+/// before persisting changes or performing side effects.
 ///
 /// # Panics
 ///
@@ -211,69 +509,218 @@ pub fn verify_and_record_release(
     classical_sig: &BytesN<64>,
     pq_sig: &BytesN<MLDSA65_SIG_LEN>,
 ) -> Result<ReleaseManifestV1, GuardError> {
-    if policy.frozen {
-        return Err(GuardError::PolicyFrozen);
-    }
+    let attestations = Vec::new(env);
+    verify_and_record_release_with_attestations(
+        env,
+        policy,
+        manifest_bytes,
+        classical_sig,
+        pq_sig,
+        &attestations,
+    )
+}
 
-    let manifest = decode_manifest(manifest_bytes)?;
-    if manifest.operation != OperationKind::ContractUpgrade {
+/// Validates release, freeze, or unfreeze authorization with optional independent reviewer
+/// attestations and advances `policy` state in place.
+///
+/// Key rotation is handled by [`verify_and_record_key_rotation`].
+///
+/// # Errors
+///
+/// Returns a [`GuardError`] for any failed fail-closed policy, state, verdict, signer, or
+/// reviewer threshold check.
+///
+/// # Panics
+///
+/// Traps in the Soroban host if a hybrid or reviewer signature fails verification.
+pub fn verify_and_record_release_with_attestations(
+    env: &Env,
+    policy: &mut PolicyConfig,
+    manifest_bytes: &Bytes,
+    classical_sig: &BytesN<64>,
+    pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+    reviewer_attestations: &Vec<ReviewerAttestation>,
+) -> Result<ReleaseManifestV1, GuardError> {
+    let manifest = decode_authorized_manifest(env, policy, manifest_bytes)?;
+
+    match manifest.operation {
+        OperationKind::ContractUpgrade => {
+            if manifest.expected_prev_wasm_hash.as_bytes() != &policy.current_wasm_hash.to_array()
+                || manifest.target_version <= policy.current_version
+            {
+                return Err(GuardError::StateMismatch);
+            }
+            verify_signer_binding_and_signatures(
+                env,
+                policy,
+                manifest_bytes,
+                &manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+            )?;
+            policy.last_release_seq = manifest.release_seq;
+            policy.current_wasm_hash = BytesN::from_array(env, manifest.new_wasm_hash.as_bytes());
+            policy.current_version = manifest.target_version;
+        }
+        OperationKind::PolicyFreeze => {
+            if policy.frozen {
+                return Err(GuardError::InvalidPolicyTransition);
+            }
+            verify_unchanged_executable_state(policy, &manifest)?;
+            if manifest.report_hash != Digest32::zero()
+                || manifest.build_commitment != Digest32::zero()
+            {
+                return Err(GuardError::InvalidPolicyTransition);
+            }
+            verify_signer_binding_and_signatures(
+                env,
+                policy,
+                manifest_bytes,
+                &manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+            )?;
+            let next_epoch = policy
+                .policy_epoch
+                .checked_add(1)
+                .ok_or(GuardError::InvalidPolicyTransition)?;
+            policy.last_release_seq = manifest.release_seq;
+            policy.policy_epoch = next_epoch;
+            policy.frozen = true;
+        }
+        OperationKind::PolicyUnfreeze => {
+            if !policy.frozen {
+                return Err(GuardError::InvalidPolicyTransition);
+            }
+            verify_unchanged_executable_state(policy, &manifest)?;
+            if manifest.report_hash != Digest32::zero()
+                || manifest.build_commitment != Digest32::zero()
+            {
+                return Err(GuardError::InvalidPolicyTransition);
+            }
+            verify_signer_binding_and_signatures(
+                env,
+                policy,
+                manifest_bytes,
+                &manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+            )?;
+            let next_epoch = policy
+                .policy_epoch
+                .checked_add(1)
+                .ok_or(GuardError::InvalidPolicyTransition)?;
+            policy.last_release_seq = manifest.release_seq;
+            policy.policy_epoch = next_epoch;
+            policy.frozen = false;
+        }
+        OperationKind::KeyRotation | OperationKind::SpaceEvidence | _ => {
+            return Err(GuardError::UnsupportedOperation);
+        }
+    }
+    Ok(manifest)
+}
+
+/// Validates an authenticated key rotation/revocation, increments `policy_epoch`, and replaces
+/// pinned hybrid keys and roles in `policy`.
+///
+/// The manifest must be signed by the current pinned hybrid keys (plus reviewer threshold
+/// attestations if configured), commit to the replacement keys through
+/// `manifest.report_hash == compute_key_rotation_commitment(...)`, keep the executable hash and
+/// version unchanged, and advance `release_seq`. Both replacement keys must differ from the old
+/// keys, preventing replayed old approvals after rotation.
+///
+/// # Errors
+///
+/// Returns [`GuardError::UnsupportedOperation`] if `manifest.operation` is not
+/// [`OperationKind::KeyRotation`], [`GuardError::InvalidRotation`] for invalid replacement
+/// keys/roles/epoch or commitment, or any policy/signer error from fail-closed checks.
+///
+/// # Panics
+///
+/// Traps in the Soroban host if a hybrid or reviewer signature fails verification.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "key rotation requires old signatures, reviewer attestations, and replacement key policy fields"
+)]
+pub fn verify_and_record_key_rotation(
+    env: &Env,
+    policy: &mut PolicyConfig,
+    manifest_bytes: &Bytes,
+    classical_sig: &BytesN<64>,
+    pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+    reviewer_attestations: &Vec<ReviewerAttestation>,
+    new_classical_pubkey: &BytesN<32>,
+    new_pq_pubkey: &BytesN<MLDSA65_PUBKEY_LEN>,
+    new_classical_role: u32,
+    new_pq_role: u32,
+) -> Result<ReleaseManifestV1, GuardError> {
+    let manifest = decode_authorized_manifest(env, policy, manifest_bytes)?;
+    if manifest.operation != OperationKind::KeyRotation {
         return Err(GuardError::UnsupportedOperation);
     }
-
-    if manifest.network_id.as_bytes() != &env.ledger().network_id().to_array() {
-        return Err(GuardError::NetworkMismatch);
-    }
-
-    if manifest.gate_contract_id.as_bytes() != &policy.gate_contract_id.to_array()
-        || manifest.target_contract_id.as_bytes() != &policy.target_contract_id.to_array()
+    verify_unchanged_executable_state(policy, &manifest)?;
+    if manifest.build_commitment != Digest32::zero()
+        || role_is_invalid(new_classical_role)
+        || role_is_invalid(new_pq_role)
     {
-        return Err(GuardError::TargetMismatch);
+        return Err(GuardError::InvalidRotation);
+    }
+    validate_reviewer_pubkeys(
+        &policy.reviewer_pubkeys,
+        policy.reviewer_threshold,
+        new_classical_pubkey,
+    )?;
+    let new_classical_key_id = compute_ed25519_key_id(env, new_classical_pubkey);
+    let new_pq_key_id = compute_mldsa65_key_id(env, new_pq_pubkey);
+    if new_classical_key_id == policy.classical_key_id || new_pq_key_id == policy.pq_key_id {
+        return Err(GuardError::InvalidRotation);
+    }
+    let new_policy_epoch = policy
+        .policy_epoch
+        .checked_add(1)
+        .ok_or(GuardError::InvalidRotation)?;
+    let expected_commitment = compute_key_rotation_commitment(
+        env,
+        new_classical_pubkey,
+        new_pq_pubkey,
+        new_classical_role,
+        new_pq_role,
+        new_policy_epoch,
+    );
+    if manifest.report_hash.as_bytes() != &expected_commitment.to_array() {
+        return Err(GuardError::InvalidRotation);
     }
 
-    if policy.policy_epoch == 0 || manifest.policy_epoch != policy.policy_epoch {
-        return Err(GuardError::PolicyEpochMismatch);
-    }
+    verify_signer_binding_and_signatures(
+        env,
+        policy,
+        manifest_bytes,
+        &manifest,
+        classical_sig,
+        pq_sig,
+        reviewer_attestations,
+    )?;
 
-    let Some(expected_seq) = policy.last_release_seq.checked_add(1) else {
-        return Err(GuardError::StaleSequence);
-    };
-    if manifest.release_seq != expected_seq {
-        return Err(GuardError::StaleSequence);
-    }
-
-    if manifest.expires_at_ledger < env.ledger().sequence() {
-        return Err(GuardError::ExpiredProposal);
-    }
-
-    if manifest.expected_prev_wasm_hash.as_bytes() != &policy.current_wasm_hash.to_array()
-        || manifest.target_version <= policy.current_version
-    {
-        return Err(GuardError::StateMismatch);
-    }
-
-    if manifest.verdict != EvidenceVerdict::Passed {
-        return Err(GuardError::InvalidVerdict);
-    }
-
-    let derived_classical_id = compute_ed25519_key_id(env, &policy.classical_pubkey);
-    let derived_pq_id = compute_mldsa65_key_id(env, &policy.pq_pubkey);
-    if derived_classical_id != policy.classical_key_id
-        || derived_pq_id != policy.pq_key_id
-        || manifest.classical_key_id.as_bytes() != &policy.classical_key_id.to_array()
-        || u32::from(manifest.classical_role.to_u8()) != policy.classical_role
-        || manifest.pq_key_id.as_bytes() != &policy.pq_key_id.to_array()
-        || u32::from(manifest.pq_role.to_u8()) != policy.pq_role
-    {
-        return Err(GuardError::SignerMismatch);
-    }
-
-    verify_hybrid_signatures(env, policy, manifest_bytes, classical_sig, pq_sig);
-
+    policy.classical_pubkey = new_classical_pubkey.clone();
+    policy.classical_key_id = new_classical_key_id;
+    policy.classical_role = new_classical_role;
+    policy.pq_pubkey = new_pq_pubkey.clone();
+    policy.pq_key_id = new_pq_key_id;
+    policy.pq_role = new_pq_role;
+    policy.policy_epoch = new_policy_epoch;
     policy.last_release_seq = manifest.release_seq;
-    policy.current_wasm_hash = BytesN::from_array(env, manifest.new_wasm_hash.as_bytes());
-    policy.current_version = manifest.target_version;
-
     Ok(manifest)
+}
+
+fn role_is_invalid(role_code: u32) -> bool {
+    let Ok(role_byte) = u8::try_from(role_code) else {
+        return true;
+    };
+    SignerRole::try_from(role_byte).is_err()
 }
 
 /// Constructs a bounded [`ReleaseReceipt`] from a verified canonical manifest.
@@ -357,6 +804,8 @@ mod tests {
             current_wasm_hash: BytesN::from_array(&env, &prev_wasm),
             current_version: 1,
             frozen: false,
+            reviewer_pubkeys: Vec::new(&env),
+            reviewer_threshold: 0,
         };
 
         let manifest = ReleaseManifestV1 {
@@ -685,5 +1134,333 @@ mod tests {
             &ed_sig,
             &bad_ml,
         );
+    }
+
+    fn sign_with_reviewer(
+        env: &Env,
+        key: &EdSigningKey,
+        manifest: &ReleaseManifestV1,
+    ) -> ReviewerAttestation {
+        let raw = manifest.encode_bytes();
+        let digest: [u8; 32] = Sha256::digest(raw).into();
+        let mut message = [0_u8; 33 + 32];
+        message[..33].copy_from_slice(REVIEW_ATTESTATION_DOMAIN_V1);
+        message[33..].copy_from_slice(&digest);
+        let sig = key.sign(&message).to_bytes();
+        ReviewerAttestation {
+            reviewer_index: 0,
+            signature: BytesN::from_array(env, &sig),
+        }
+    }
+
+    #[test]
+    fn freeze_and_unfreeze_under_hybrid_control_increment_epoch() {
+        let mut fixture = deterministic_fixture();
+        let prev_wasm = fixture.policy.current_wasm_hash.to_array();
+        let freeze = ReleaseManifestV1 {
+            operation: OperationKind::PolicyFreeze,
+            expected_prev_wasm_hash: Digest32(prev_wasm),
+            new_wasm_hash: Digest32(prev_wasm),
+            target_version: 1,
+            report_hash: Digest32::zero(),
+            build_commitment: Digest32::zero(),
+            ..fixture.manifest
+        };
+        let (bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &freeze);
+        let decoded =
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &bytes, &ed_sig, &ml_sig)
+                .expect("hybrid-signed freeze must pass");
+        assert_eq!(decoded, freeze);
+        assert!(fixture.policy.frozen);
+        assert_eq!(fixture.policy.policy_epoch, 2);
+        assert_eq!(fixture.policy.last_release_seq, 1);
+
+        // An upgrade while frozen fails closed with PolicyFrozen.
+        let upgrade = ReleaseManifestV1 {
+            operation: OperationKind::ContractUpgrade,
+            policy_epoch: 2,
+            release_seq: 2,
+            ..fixture.manifest
+        };
+        let (u_bytes, u_ed, u_ml) = sign_manifest(&fixture, &upgrade);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &u_bytes, &u_ed, &u_ml),
+            Err(GuardError::PolicyFrozen)
+        );
+
+        let unfreeze = ReleaseManifestV1 {
+            operation: OperationKind::PolicyUnfreeze,
+            policy_epoch: 2,
+            release_seq: 2,
+            expires_at_ledger: 500,
+            ..freeze
+        };
+        let (x_bytes, x_ed, x_ml) = sign_manifest(&fixture, &unfreeze);
+        verify_and_record_release(&fixture.env, &mut fixture.policy, &x_bytes, &x_ed, &x_ml)
+            .expect("hybrid-signed unfreeze must pass while frozen");
+        assert!(!fixture.policy.frozen);
+        assert_eq!(fixture.policy.policy_epoch, 3);
+        assert_eq!(fixture.policy.last_release_seq, 2);
+
+        // Unfreeze while not frozen fails closed and leaves state unchanged.
+        let again = ReleaseManifestV1 {
+            policy_epoch: 3,
+            release_seq: 3,
+            expires_at_ledger: 500,
+            ..unfreeze
+        };
+        let (a_bytes, a_ed, a_ml) = sign_manifest(&fixture, &again);
+        assert_eq!(
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &a_bytes, &a_ed, &a_ml),
+            Err(GuardError::InvalidPolicyTransition)
+        );
+        assert!(!fixture.policy.frozen);
+        assert_eq!(fixture.policy.policy_epoch, 3);
+    }
+
+    #[test]
+    fn authenticated_key_rotation_increments_epoch_and_revokes_old_keys() {
+        let mut fixture = deterministic_fixture();
+        let old_ed = fixture.policy.classical_key_id.clone();
+        let old_pq = fixture.policy.pq_key_id.clone();
+
+        let classical_signer = EdSigningKey::from_bytes(&[0x71_u8; 32]);
+        let new_ed_pk =
+            BytesN::from_array(&fixture.env, &classical_signer.verifying_key().to_bytes());
+        let quantum_signer = MlSigningKey::<MlDsa65>::from_seed(&[0x92_u8; 32].into());
+        let new_ml_pk_bytes: [u8; MLDSA65_PUBKEY_LEN] =
+            quantum_signer.verifying_key().encode().into();
+        let new_ml_pk = BytesN::from_array(&fixture.env, &new_ml_pk_bytes);
+
+        let next_epoch = fixture.policy.policy_epoch + 1;
+        let commitment = compute_key_rotation_commitment(
+            &fixture.env,
+            &new_ed_pk,
+            &new_ml_pk,
+            u32::from(SignerRole::Maintainer.to_u8()),
+            u32::from(SignerRole::SecurityReviewer.to_u8()),
+            next_epoch,
+        );
+        let rotation = ReleaseManifestV1 {
+            operation: OperationKind::KeyRotation,
+            expected_prev_wasm_hash: Digest32(fixture.policy.current_wasm_hash.to_array()),
+            new_wasm_hash: Digest32(fixture.policy.current_wasm_hash.to_array()),
+            target_version: fixture.policy.current_version,
+            report_hash: Digest32(commitment.to_array()),
+            build_commitment: Digest32::zero(),
+            ..fixture.manifest
+        };
+        let (bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &rotation);
+        let empty_attestations = Vec::new(&fixture.env);
+
+        // Wrong commitment fails closed with state unchanged.
+        let mut bad_rotation = rotation;
+        bad_rotation.report_hash = Digest32([0xEE; 32]);
+        let (b_bytes, b_ed, b_ml) = sign_manifest(&fixture, &bad_rotation);
+        assert_eq!(
+            verify_and_record_key_rotation(
+                &fixture.env,
+                &mut fixture.policy,
+                &b_bytes,
+                &b_ed,
+                &b_ml,
+                &empty_attestations,
+                &new_ed_pk,
+                &new_ml_pk,
+                1,
+                2,
+            ),
+            Err(GuardError::InvalidRotation)
+        );
+        assert_eq!(fixture.policy.classical_key_id, old_ed);
+
+        verify_and_record_key_rotation(
+            &fixture.env,
+            &mut fixture.policy,
+            &bytes,
+            &ed_sig,
+            &ml_sig,
+            &empty_attestations,
+            &new_ed_pk,
+            &new_ml_pk,
+            1,
+            2,
+        )
+        .expect("authenticated rotation must pass");
+        assert_eq!(fixture.policy.policy_epoch, next_epoch);
+        assert_eq!(fixture.policy.last_release_seq, 1);
+        let expected_new_ed_id = compute_ed25519_key_id(&fixture.env, &new_ed_pk);
+        let expected_new_pq_id = compute_mldsa65_key_id(&fixture.env, &new_ml_pk);
+        assert_ne!(fixture.policy.classical_key_id, old_ed);
+        assert_ne!(fixture.policy.pq_key_id, old_pq);
+        assert_eq!(fixture.policy.classical_key_id, expected_new_ed_id);
+        assert_eq!(fixture.policy.pq_key_id, expected_new_pq_id);
+
+        // Replayed old-epoch approval with old keys is rejected.
+        let replay =
+            verify_and_record_release(&fixture.env, &mut fixture.policy, &bytes, &ed_sig, &ml_sig);
+        assert_eq!(replay, Err(GuardError::PolicyEpochMismatch));
+
+        // Rotating both keys onto themselves is rejected.
+        let mut self_rotation = rotation;
+        let new_epoch = fixture.policy.policy_epoch + 1;
+        let self_commitment =
+            compute_key_rotation_commitment(&fixture.env, &new_ed_pk, &new_ml_pk, 1, 2, new_epoch);
+        self_rotation.policy_epoch = fixture.policy.policy_epoch;
+        self_rotation.release_seq = 2;
+        self_rotation.report_hash = Digest32(self_commitment.to_array());
+        let raw = self_rotation.encode_bytes();
+        let self_ed = BytesN::from_array(&fixture.env, &classical_signer.sign(&raw).to_bytes());
+        let self_ml: [u8; MLDSA65_SIG_LEN] = quantum_signer.sign(&raw).encode().into();
+        let self_ml = BytesN::from_array(&fixture.env, &self_ml);
+        let self_bytes = Bytes::from_slice(&fixture.env, &raw);
+        assert_eq!(
+            verify_and_record_key_rotation(
+                &fixture.env,
+                &mut fixture.policy,
+                &self_bytes,
+                &self_ed,
+                &self_ml,
+                &empty_attestations,
+                &new_ed_pk,
+                &new_ml_pk,
+                1,
+                2,
+            ),
+            Err(GuardError::InvalidRotation)
+        );
+    }
+
+    #[test]
+    fn reviewer_threshold_requires_distinct_independent_attestations() {
+        let mut fixture = deterministic_fixture();
+        let reviewer_a = EdSigningKey::from_bytes(&[0xA1_u8; 32]);
+        let reviewer_b = EdSigningKey::from_bytes(&[0xB2_u8; 32]);
+        fixture
+            .policy
+            .reviewer_pubkeys
+            .push_back(BytesN::from_array(
+                &fixture.env,
+                &reviewer_a.verifying_key().to_bytes(),
+            ));
+        fixture
+            .policy
+            .reviewer_pubkeys
+            .push_back(BytesN::from_array(
+                &fixture.env,
+                &reviewer_b.verifying_key().to_bytes(),
+            ));
+        fixture.policy.reviewer_threshold = 2;
+
+        let (bytes, ed_sig, ml_sig) = sign_manifest(&fixture, &fixture.manifest);
+        let none = Vec::new(&fixture.env);
+        assert_eq!(
+            verify_and_record_release_with_attestations(
+                &fixture.env,
+                &mut fixture.policy,
+                &bytes,
+                &ed_sig,
+                &ml_sig,
+                &none,
+            ),
+            Err(GuardError::InvalidReviewerAttestation)
+        );
+
+        let one = sign_with_reviewer(&fixture.env, &reviewer_a, &fixture.manifest);
+        let mut only_one = Vec::new(&fixture.env);
+        only_one.push_back(one.clone());
+        assert_eq!(
+            verify_and_record_release_with_attestations(
+                &fixture.env,
+                &mut fixture.policy,
+                &bytes,
+                &ed_sig,
+                &ml_sig,
+                &only_one,
+            ),
+            Err(GuardError::InvalidReviewerAttestation)
+        );
+
+        // Duplicate reviewer key configuration is rejected.
+        let dup = fixture.policy.reviewer_pubkeys.get(0).expect("first key");
+        let mut duplicated = Vec::new(&fixture.env);
+        duplicated.push_back(dup.clone());
+        duplicated.push_back(dup);
+        assert_eq!(
+            validate_reviewer_pubkeys(&duplicated, 1, &fixture.policy.classical_pubkey),
+            Err(GuardError::InvalidReviewerAttestation)
+        );
+
+        // Duplicate index never counts twice even with two signatures.
+        let mut duplicated = Vec::new(&fixture.env);
+        duplicated.push_back(one.clone());
+        duplicated.push_back(one);
+        assert_eq!(
+            verify_and_record_release_with_attestations(
+                &fixture.env,
+                &mut fixture.policy,
+                &bytes,
+                &ed_sig,
+                &ml_sig,
+                &duplicated,
+            ),
+            Err(GuardError::InvalidReviewerAttestation)
+        );
+
+        let second_a = sign_with_reviewer(&fixture.env, &reviewer_b, &fixture.manifest);
+        let second_b = ReviewerAttestation {
+            reviewer_index: 1,
+            signature: second_a.signature,
+        };
+        let first = sign_with_reviewer(&fixture.env, &reviewer_a, &fixture.manifest);
+        let mut threshold_met = Vec::new(&fixture.env);
+        threshold_met.push_back(first);
+        threshold_met.push_back(second_b);
+        verify_and_record_release_with_attestations(
+            &fixture.env,
+            &mut fixture.policy,
+            &bytes,
+            &ed_sig,
+            &ml_sig,
+            &threshold_met,
+        )
+        .expect("two distinct reviewer attestations must satisfy threshold 2");
+        assert_eq!(fixture.policy.last_release_seq, 1);
+    }
+    #[test]
+    fn policy_domain_vectors_match_offchain_fixture() {
+        let env = test_env();
+        let mut expected =
+            include_str!("../../../fixtures/test-vectors/policy_v1_golden.txt").lines();
+        let ed = BytesN::from_array(
+            &env,
+            include_bytes!("../../../fixtures/test-vectors/golden_ed25519_pk.bin"),
+        );
+        let pq = BytesN::from_array(
+            &env,
+            include_bytes!("../../../fixtures/test-vectors/golden_mldsa65_pk.bin"),
+        );
+        let manifest = Bytes::from_slice(
+            &env,
+            include_bytes!("../../../fixtures/test-vectors/golden_manifest.bin"),
+        );
+        let commitment = compute_key_rotation_commitment(&env, &ed, &pq, 1, 2, 2);
+        let digest = env.crypto().sha256(&manifest).into();
+        let mut review_message = [0_u8; 65];
+        compute_reviewer_attestation_message(&env, &digest).copy_into_slice(&mut review_message);
+        for bytes in [commitment.to_array().as_slice(), review_message.as_slice()] {
+            let line = expected.next().expect("golden hex line");
+            let alphabet = b"0123456789abcdef";
+            assert!(
+                bytes
+                    .iter()
+                    .flat_map(|byte| [
+                        alphabet[usize::from(byte >> 4)],
+                        alphabet[usize::from(byte & 15)],
+                    ])
+                    .eq(line.bytes()),
+                "native policy domain bytes differ from the golden vector"
+            );
+        }
     }
 }

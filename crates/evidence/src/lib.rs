@@ -1,5 +1,6 @@
 //! Portable release packet serialization, differential reports, and receipt records.
 
+pub mod interface;
 pub mod metadata;
 pub mod packet;
 pub mod report;
@@ -11,6 +12,9 @@ use chivyxgurad_protocol::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::interface::{
+    INTERFACE_REPORT_SCHEMA_VERSION, InterfaceCompatibility, InterfaceReport,
+};
 pub use crate::metadata::{BuildInfo, ManifestView, PolicyPublic, ReceiptRecord};
 pub use crate::packet::ReleasePacket;
 pub use crate::report::{DiffReport, ScenarioResult, ScenarioStatus};
@@ -137,6 +141,26 @@ mod golden_vectors {
     use serde::{Deserialize, Serialize};
 
     use crate::serde_helpers::serialize_canonical_json;
+
+    #[test]
+    fn p1_policy_domain_vectors_match() {
+        let ed = include_bytes!("../../../fixtures/test-vectors/golden_ed25519_pk.bin");
+        let pq = include_bytes!("../../../fixtures/test-vectors/golden_mldsa65_pk.bin");
+        let manifest = include_bytes!("../../../fixtures/test-vectors/golden_manifest.bin");
+        let expected = include_str!("../../../fixtures/test-vectors/policy_v1_golden.txt");
+        let commitment = chivyxgurad_crypto::compute_key_rotation_commitment(
+            ed,
+            pq,
+            SignerRole::Maintainer,
+            SignerRole::SecurityReviewer,
+            2,
+        );
+        let message = chivyxgurad_crypto::compute_reviewer_attestation_message(manifest);
+        assert_eq!(
+            format!("{}\n{}\n", hex::encode(commitment.0), hex::encode(message)),
+            expected
+        );
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct GoldenVectorFile {

@@ -94,7 +94,7 @@ pub struct VerificationReport {
     pub pq_signature: CheckResult,
     /// Binding check across manifest fields, key IDs, roles, and `policy-public.json`.
     pub policy_binding: CheckResult,
-    /// On-chain transaction outcome and observed contract executable hash check.
+    /// Final transaction, matching execution event, and observed contract executable check.
     pub ledger_receipt: CheckResult,
     /// Overall release lifecycle status aligned with Master Plan Section 13.3.
     pub overall_status: ReleaseStatus,

@@ -4,13 +4,16 @@ use chivyxgurad_crypto::sha256;
 use chivyxgurad_protocol::Digest32;
 
 /// Default differential test suite identifier for the `demo-target` upgrade flow.
-pub const DEFAULT_SUITE_NAME: &str = "demo-target-v1-to-v2";
+pub const DEFAULT_SUITE_NAME: &str = "guarded-counter-upgrade";
 
 /// Domain separation prefix for deterministic `suite_hash` computation.
 const SUITE_HASH_DOMAIN: &[u8] = b"CHIVYXGURAD/SUITE-SPEC/V1";
 
 /// Expected Soroban protocol version for compiled Protocol 30 contracts.
 pub const EXPECTED_SOROBAN_PROTOCOL_VERSION: u32 = 30;
+
+/// Maximum number of baseline increments in a generated storage fixture.
+pub const MAX_FIXTURE_INCREMENTS: u8 = 16;
 
 /// Built-in deterministic differential test scenario category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,6 +33,11 @@ pub enum ScenarioKind {
     NegativeUpgradeAuthRejection,
     /// Execute a real hybrid-signed V1 -> candidate V2 upgrade and verify state & post-upgrade invariants.
     UpgradePreservesStateAndEnforcesPostUpgradeInvariants,
+    /// Exercise a guarded upgrade from legacy policy storage and bounded baseline increments.
+    StorageStateUpgrade {
+        /// Number of authorized increments before the upgrade; zero leaves the counter untouched.
+        pre_upgrade_increments: u8,
+    },
 }
 
 impl ScenarioKind {
@@ -46,6 +54,7 @@ impl ScenarioKind {
             Self::UpgradePreservesStateAndEnforcesPostUpgradeInvariants => {
                 "upgrade_preserves_state_and_enforces_post_upgrade_invariants"
             }
+            Self::StorageStateUpgrade { .. } => "storage_state_upgrade",
         }
     }
 }
@@ -107,14 +116,14 @@ impl SuiteSpec {
     pub fn default_demo_target() -> Self {
         Self {
             name: DEFAULT_SUITE_NAME.to_owned(),
-            version: 1,
+            version: 3,
             expected_protocol_version: EXPECTED_SOROBAN_PROTOCOL_VERSION,
             scenarios: vec![
                 ScenarioSpec {
                     id: "wasm_spec_and_exports_match".to_owned(),
                     kind: ScenarioKind::WasmMetadataAndAbiMatch,
                     description: "Validate Protocol 30 WASM structure, exported functions, and contractspecv0 signatures without executing untrusted host calls".to_owned(),
-                    expected: "Both baseline and candidate target Protocol 30 and expose matching demo-target ABI functions".to_owned(),
+                    expected: "Both contracts target Protocol 30 and expose matching guarded counter functions".to_owned(),
                     requirement: ScenarioRequirement::Required,
                     expected_delta: 1,
                 },
@@ -130,7 +139,7 @@ impl SuiteSpec {
                     id: "version_monotonic_transition".to_owned(),
                     kind: ScenarioKind::VersionMonotonicTransition,
                     description: "Invoke version() on isolated baseline and candidate contracts to verify monotonic version progression".to_owned(),
-                    expected: "candidate version strictly exceeds baseline version (1 -> 2)".to_owned(),
+                    expected: "candidate version strictly exceeds baseline version".to_owned(),
                     requirement: ScenarioRequirement::Required,
                     expected_delta: 1,
                 },
@@ -161,11 +170,13 @@ impl SuiteSpec {
                 ScenarioSpec {
                     id: "upgrade_v1_to_candidate_preserves_state".to_owned(),
                     kind: ScenarioKind::UpgradePreservesStateAndEnforcesPostUpgradeInvariants,
-                    description: "Execute real Ed25519 + ML-DSA-65 signed approve_and_execute on V1 to upgrade to candidate WASM, then verify persisted counter, receipt, replay rejection, and post-upgrade increment invariants".to_owned(),
+                    description: "Execute a hybrid-signed upgrade from baseline to candidate, then check counter, receipt, replay rejection and increment invariants".to_owned(),
                     expected: "Contract upgrades to candidate hash, preserves counter=2, records receipt, rejects replay, and post-upgrade increment enforces auth and +1 delta".to_owned(),
                     requirement: ScenarioRequirement::Required,
                     expected_delta: 1,
                 },
+                ScenarioSpec::storage_state_upgrade(0),
+                ScenarioSpec::storage_state_upgrade(8),
             ],
         }
     }
@@ -188,9 +199,36 @@ impl SuiteSpec {
             push_len_prefixed(&mut buf, scenario.expected.as_bytes());
             buf.push(scenario.requirement.code());
             buf.extend_from_slice(&scenario.expected_delta.to_be_bytes());
+            if let ScenarioKind::StorageStateUpgrade {
+                pre_upgrade_increments,
+            } = scenario.kind
+            {
+                buf.push(pre_upgrade_increments);
+            }
         }
 
         sha256(&buf)
+    }
+}
+
+impl ScenarioSpec {
+    /// Defines a storage fixture. Requests above [`MAX_FIXTURE_INCREMENTS`] cannot execute.
+    #[must_use]
+    pub fn storage_state_upgrade(pre_upgrade_increments: u8) -> Self {
+        Self {
+            id: format!("upgrade_storage_after_{pre_upgrade_increments}_increments"),
+            kind: ScenarioKind::StorageStateUpgrade {
+                pre_upgrade_increments,
+            },
+            description: format!(
+                "Use a legacy policy and {pre_upgrade_increments} baseline increments before a hybrid-signed upgrade"
+            ),
+            expected: format!(
+                "Counter stays {pre_upgrade_increments} across upgrade and advances by one only with caller authorization"
+            ),
+            requirement: ScenarioRequirement::Required,
+            expected_delta: 1,
+        }
     }
 }
 

@@ -97,8 +97,8 @@ impl RunnerConfig {
         Self {
             baseline_wasm_path: baseline_wasm_path.as_ref().to_path_buf(),
             candidate_wasm_path: candidate_wasm_path.as_ref().to_path_buf(),
-            baseline_label: "v1".to_owned(),
-            candidate_label: "v2".to_owned(),
+            baseline_label: "baseline".to_owned(),
+            candidate_label: "candidate".to_owned(),
             suite: SuiteSpec::default_demo_target(),
             generated_at_utc: DEFAULT_GENERATED_AT_UTC.to_owned(),
         }

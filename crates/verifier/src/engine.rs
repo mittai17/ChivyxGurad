@@ -5,12 +5,15 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use chivyxgurad_crypto::{
-    compute_ed25519_key_id, compute_mldsa65_key_id, compute_network_id, sha256,
-    verify_ed25519_strict, verify_mldsa65,
+    compute_ed25519_key_id, compute_key_rotation_commitment, compute_mldsa65_key_id,
+    compute_network_id, compute_reviewer_attestation_message, sha256, verify_ed25519_strict,
+    verify_mldsa65,
 };
+use chivyxgurad_evidence::metadata::{PolicyAuthorization, ReplacementKeys};
 use chivyxgurad_evidence::packet::{
     FILE_BUILD_INFO, FILE_CANDIDATE_WASM, FILE_CLASSICAL_SIG, FILE_MANIFEST_BIN,
-    FILE_POLICY_PUBLIC, FILE_PQ_SIG, FILE_RECEIPT, FILE_REPORT_JSON, read_bounded_file,
+    FILE_POLICY_AUTHORIZATION, FILE_POLICY_PUBLIC, FILE_PQ_SIG, FILE_RECEIPT, FILE_REPORT_JSON,
+    FILE_SUBMISSION, read_bounded_file,
 };
 use chivyxgurad_evidence::{
     BuildInfo, CLASSICAL_SIG_BYTES, DiffReport, EvidenceError, MANIFEST_BIN_BYTES,
@@ -20,7 +23,7 @@ use chivyxgurad_evidence::{
 use chivyxgurad_protocol::{
     Digest32, ED25519_SIG_LEN, EvidenceVerdict, MLDSA65_SIG_LEN, OperationKind, ReleaseManifestV1,
 };
-use chivyxgurad_stellar::{TxFinalStatus, TxOutcome};
+use chivyxgurad_stellar::{StellarNetwork, TxFinalStatus, TxOutcome};
 
 use crate::error::VerifierError;
 use crate::report::{CheckResult, CheckStatus, VerificationReport};
@@ -46,8 +49,9 @@ pub fn verify_packet_offline(packet_dir: &Path) -> Result<VerificationReport, Ve
 /// Verifies a release packet directory together with an optional observed live [`TxOutcome`].
 ///
 /// Reaches [`ReleaseStatus::Verified`] and `is_verified = true` only when every offline check
-/// passes AND `observed` is `Some` with [`TxFinalStatus::Success`], a valid closed ledger, and
-/// `observed_wasm_hash == Some(manifest.new_wasm_hash)`.
+/// passes and `observed` supplies a finalized transaction at or before expiry, a matching
+/// target release-execution event carrying the manifest digest, and the approved executable hash.
+/// The caller must supply observations from the configured network's trusted RPC.
 ///
 /// # Errors
 ///
@@ -80,8 +84,6 @@ pub fn verify_packet_with_policy_and_receipt(
 
     let (manifest_decode, decoded_manifest, manifest_digest, manifest_presence) =
         verify_manifest(artifacts.manifest_bytes.as_deref());
-    let manifest_view = decoded_manifest.as_ref().map(ManifestView::from_manifest);
-
     let (packet_policy, policy_parse_err) = parse_policy(artifacts.policy_bytes.as_deref());
     let (packet_receipt, receipt_parse_err) = parse_receipt(artifacts.receipt_bytes.as_deref());
 
@@ -127,8 +129,12 @@ pub fn verify_packet_with_policy_and_receipt(
         ExecutionEvidence::PreExecution
     };
 
-    let policy_outcome =
-        verify_policy_binding(decoded_manifest.as_ref(), &active_policy, exec_evidence);
+    let policy_outcome = check_packet_authorization(
+        decoded_manifest.as_ref(),
+        &active_policy,
+        exec_evidence,
+        artifacts.authorization_bytes.as_deref(),
+    );
 
     let ledger_receipt = verify_ledger_receipt(
         decoded_manifest.as_ref(),
@@ -136,6 +142,7 @@ pub fn verify_packet_with_policy_and_receipt(
         packet_receipt.as_ref(),
         receipt_parse_err.as_deref(),
         observed,
+        artifacts.journal.as_deref(),
     );
 
     let all_seven_passed = manifest_decode.status.is_pass()
@@ -153,6 +160,7 @@ pub fn verify_packet_with_policy_and_receipt(
         });
 
     let overall_status = compute_overall_status(&StatusInputs {
+        submission_recorded: artifacts.journal.is_some(),
         manifest_presence,
         manifest_decode: manifest_decode.status,
         wasm_digest: wasm_digest.status,
@@ -181,7 +189,7 @@ pub fn verify_packet_with_policy_and_receipt(
         policy_binding: policy_outcome.check,
         ledger_receipt,
         overall_status,
-        manifest: manifest_view,
+        manifest: decoded_manifest.as_ref().map(ManifestView::from_manifest),
         is_verified,
     })
 }
@@ -219,6 +227,7 @@ enum VerificationVerdict {
 }
 
 struct PacketArtifacts {
+    journal: Option<Vec<u8>>,
     manifest_bytes: Option<Vec<u8>>,
     report_bytes: Option<Vec<u8>>,
     candidate_wasm: Option<Vec<u8>>,
@@ -227,6 +236,7 @@ struct PacketArtifacts {
     policy_bytes: Option<Vec<u8>>,
     receipt_bytes: Option<Vec<u8>>,
     build_info_bytes: Option<Vec<u8>>,
+    authorization_bytes: Option<Vec<u8>>,
 }
 
 struct ActivePolicy<'a> {
@@ -245,6 +255,7 @@ struct PolicyOutcome {
 }
 
 struct StatusInputs<'a> {
+    submission_recorded: bool,
     manifest_presence: ManifestPresence,
     manifest_decode: CheckStatus,
     wasm_digest: CheckStatus,
@@ -307,6 +318,7 @@ fn load_optional_bounded(
 
 fn load_packet_artifacts(dir: &Path) -> Result<PacketArtifacts, VerifierError> {
     Ok(PacketArtifacts {
+        journal: load_optional_bounded(dir, FILE_SUBMISSION, 80)?,
         manifest_bytes: load_optional_bounded(dir, FILE_MANIFEST_BIN, MAX_JSON_METADATA_BYTES)?,
         report_bytes: load_optional_bounded(dir, FILE_REPORT_JSON, MAX_REPORT_BYTES)?,
         candidate_wasm: load_optional_bounded(dir, FILE_CANDIDATE_WASM, MAX_WASM_BYTES)?,
@@ -319,6 +331,11 @@ fn load_packet_artifacts(dir: &Path) -> Result<PacketArtifacts, VerifierError> {
         policy_bytes: load_optional_bounded(dir, FILE_POLICY_PUBLIC, MAX_JSON_METADATA_BYTES)?,
         receipt_bytes: load_optional_bounded(dir, FILE_RECEIPT, MAX_JSON_METADATA_BYTES)?,
         build_info_bytes: load_optional_bounded(dir, FILE_BUILD_INFO, MAX_JSON_METADATA_BYTES)?,
+        authorization_bytes: load_optional_bounded(
+            dir,
+            FILE_POLICY_AUTHORIZATION,
+            MAX_JSON_METADATA_BYTES,
+        )?,
     })
 }
 
@@ -447,10 +464,46 @@ fn verify_wasm(
             "skipped because manifest.bin failed to decode",
         );
     };
+    if manifest.operation != OperationKind::ContractUpgrade && candidate_wasm.is_none() {
+        return if manifest.build_commitment == Digest32::zero()
+            && build_info_bytes.is_none()
+            && manifest.new_wasm_hash == manifest.expected_prev_wasm_hash
+        {
+            CheckResult::pass(
+                "wasm_digest",
+                "policy-only operation leaves the executable unchanged",
+            )
+        } else {
+            CheckResult::fail(
+                "wasm_digest",
+                "unexpected executable or build change in policy-only operation",
+            )
+        };
+    }
     let Some(wasm) = candidate_wasm else {
         return CheckResult::not_checked("wasm_digest", "candidate.wasm is not present in packet");
     };
-
+    match (
+        manifest.build_commitment == Digest32::zero(),
+        build_info_bytes,
+    ) {
+        (false, None) => {
+            return CheckResult::fail("wasm_digest", "signed build-info.json is missing");
+        }
+        (true, Some(_)) => {
+            return CheckResult::fail(
+                "wasm_digest",
+                "build-info.json is not bound by the manifest",
+            );
+        }
+        (false, Some(bytes)) if sha256(bytes) != manifest.build_commitment => {
+            return CheckResult::fail(
+                "wasm_digest",
+                "build-info.json sha256 does not match manifest.build_commitment",
+            );
+        }
+        _ => {}
+    }
     let actual = sha256(wasm);
     if actual != manifest.new_wasm_hash {
         return CheckResult::fail(
@@ -479,12 +532,10 @@ fn verify_wasm(
                 "build-info.json artifact_sha256 does not match candidate.wasm",
             );
         }
-        if manifest.build_commitment != Digest32::zero()
-            && sha256(bi_bytes) != manifest.build_commitment
-        {
+        if build_info.target_triple != "wasm32v1-none" {
             return CheckResult::fail(
                 "wasm_digest",
-                "build-info.json sha256 does not match manifest.build_commitment",
+                "build-info.json target_triple is not wasm32v1-none",
             );
         }
     }
@@ -511,6 +562,19 @@ fn verify_report(
             failure: ReportFailureKind::None,
         };
     };
+    if manifest.operation != OperationKind::ContractUpgrade {
+        return if report_bytes.is_some() {
+            report_tampered("policy-only operation cannot include a differential report")
+        } else {
+            ReportOutcome {
+                check: CheckResult::pass(
+                    "report_digest",
+                    "no differential report required for this policy-only operation",
+                ),
+                failure: ReportFailureKind::None,
+            }
+        };
+    }
     let Some(raw_bytes) = report_bytes else {
         return ReportOutcome {
             check: CheckResult::not_checked(
@@ -555,6 +619,12 @@ fn validate_report_contents(
     manifest: &ReleaseManifestV1,
     canonical_hash: Digest32,
 ) -> ReportOutcome {
+    if report.baseline_wasm_hash != manifest.expected_prev_wasm_hash.0 {
+        return report_tampered("report baseline does not match the expected previous WASM");
+    }
+    if report.scenarios.is_empty() {
+        return report_tampered("report contains no scenarios");
+    }
     if report.candidate_wasm_hash != manifest.new_wasm_hash.0 {
         return report_tampered(
             "report.json candidate_wasm_hash does not match manifest.new_wasm_hash",
@@ -753,10 +823,31 @@ fn verify_pq_sig(
     }
 }
 
+fn check_packet_authorization(
+    manifest: Option<&ReleaseManifestV1>,
+    active_policy: &ActivePolicy<'_>,
+    exec_evidence: ExecutionEvidence,
+    authorization_bytes: Option<&[u8]>,
+) -> PolicyOutcome {
+    match authorization_bytes
+        .map(PolicyAuthorization::from_json_bytes)
+        .transpose()
+    {
+        Ok(authorization) => verify_policy_binding(
+            manifest,
+            active_policy,
+            exec_evidence,
+            authorization.as_ref(),
+        ),
+        Err(error) => policy_hard_fail(format!("invalid policy authorization evidence: {error}")),
+    }
+}
+
 fn verify_policy_binding(
     manifest: Option<&ReleaseManifestV1>,
     active_policy: &ActivePolicy<'_>,
     exec_evidence: ExecutionEvidence,
+    authorization: Option<&PolicyAuthorization>,
 ) -> PolicyOutcome {
     let Some(manifest) = manifest else {
         if let Some(reason) = &active_policy.unavailable_reason {
@@ -789,7 +880,15 @@ fn verify_policy_binding(
         return policy_hard_fail(err);
     }
 
-    if let Err(err) = check_policy_state(manifest, policy, exec_evidence) {
+    if let Err(err) = check_policy_state(
+        manifest,
+        policy,
+        exec_evidence,
+        authorization.and_then(|evidence| evidence.replacement_keys.as_ref()),
+    ) {
+        return policy_hard_fail(err);
+    }
+    if let Err(err) = check_reviewers(manifest, policy, authorization) {
         return policy_hard_fail(err);
     }
 
@@ -797,7 +896,7 @@ fn verify_policy_binding(
         return PolicyOutcome {
             check: CheckResult::fail(
                 "policy_binding",
-                "contract upgrade manifest requires EvidenceVerdict::Passed",
+                "manifest requires EvidenceVerdict::Passed",
             ),
             failure: PolicyFailureKind::VerdictOnly,
         };
@@ -815,6 +914,37 @@ fn verify_policy_binding(
     }
 }
 
+fn check_reviewers(
+    manifest: &ReleaseManifestV1,
+    policy: &PolicyPublic,
+    authorization: Option<&PolicyAuthorization>,
+) -> Result<(), String> {
+    let approvals = authorization.map_or(&[][..], |evidence| evidence.reviewers.as_slice());
+    if u32::try_from(approvals.len()).map_or(true, |count| count < policy.reviewer_threshold) {
+        return Err("independent reviewer threshold not met".into());
+    }
+    let message = compute_reviewer_attestation_message(&manifest.encode_bytes());
+    let mut seen = [false; chivyxgurad_evidence::metadata::MAX_POLICY_REVIEWERS];
+    for approval in approvals {
+        let index =
+            usize::try_from(approval.reviewer_index).map_err(|_| "invalid reviewer index")?;
+        let key = policy
+            .reviewer_pubkeys
+            .get(index)
+            .ok_or("reviewer not in policy")?;
+        if std::mem::replace(&mut seen[index], true) {
+            return Err("duplicate reviewer index".into());
+        }
+        let signature: [u8; ED25519_SIG_LEN] = hex::decode(&approval.signature_hex)
+            .map_err(|_| "invalid reviewer signature encoding")?
+            .try_into()
+            .map_err(|_| "invalid reviewer signature length")?;
+        verify_ed25519_strict(key, &message, &signature)
+            .map_err(|_| "reviewer signature verification failed")?;
+    }
+    Ok(())
+}
+
 fn check_policy_identifiers(
     manifest: &ReleaseManifestV1,
     policy: &PolicyPublic,
@@ -823,6 +953,16 @@ fn check_policy_identifiers(
         .validate_key_ids()
         .map_err(|err| format!("policy key ID mismatch: {err}"))?;
 
+    if ![
+        StellarNetwork::Testnet,
+        StellarNetwork::Standalone,
+        StellarNetwork::Futurenet,
+    ]
+    .iter()
+    .any(|network| compute_network_id(network.network_passphrase()) == manifest.network_id)
+    {
+        return Err("unknown or unsupported release network".into());
+    }
     if let Some(passphrase) = &policy.network_passphrase
         && compute_network_id(passphrase).0 != policy.network_id
     {
@@ -862,12 +1002,16 @@ fn check_policy_state(
     manifest: &ReleaseManifestV1,
     policy: &PolicyPublic,
     exec_evidence: ExecutionEvidence,
+    replacement: Option<&ReplacementKeys>,
 ) -> Result<(), String> {
+    if manifest.operation != OperationKind::ContractUpgrade {
+        return check_transition_state(manifest, policy, replacement);
+    }
+    if replacement.is_some() {
+        return Err("replacement keys only apply to a key rotation".into());
+    }
     if policy.frozen {
         return Err("release policy is frozen".to_owned());
-    }
-    if manifest.operation != OperationKind::ContractUpgrade {
-        return Err("unsupported manifest operation for contract upgrade gate".to_owned());
     }
 
     let pre_exec_matches = policy.last_release_seq.checked_add(1) == Some(manifest.release_seq)
@@ -887,11 +1031,85 @@ fn check_policy_state(
     Ok(())
 }
 
+fn check_transition_state(
+    manifest: &ReleaseManifestV1,
+    policy: &PolicyPublic,
+    replacement: Option<&ReplacementKeys>,
+) -> Result<(), String> {
+    let next_epoch = policy
+        .policy_epoch
+        .checked_add(1)
+        .ok_or("policy epoch exhausted")?;
+    if policy.last_release_seq.checked_add(1) != Some(manifest.release_seq)
+        || manifest.expected_prev_wasm_hash.0 != policy.current_wasm_hash
+        || manifest.new_wasm_hash.0 != policy.current_wasm_hash
+        || manifest.target_version != policy.current_version
+        || manifest.build_commitment != Digest32::zero()
+    {
+        return Err("policy operation does not match the pre-transition policy state".into());
+    }
+    match manifest.operation {
+        OperationKind::PolicyFreeze | OperationKind::PolicyUnfreeze => {
+            if policy.frozen != (manifest.operation == OperationKind::PolicyUnfreeze)
+                || manifest.report_hash != Digest32::zero()
+                || replacement.is_some()
+            {
+                return Err("invalid freeze/unfreeze transition".into());
+            }
+        }
+        OperationKind::KeyRotation => {
+            let keys = replacement.ok_or("missing rotation commitment preimage")?;
+            if policy.frozen
+                || keys.classical_pubkey == policy.classical_pubkey
+                || keys.pq_pubkey == policy.pq_pubkey
+                || policy.reviewer_pubkeys.contains(&keys.classical_pubkey)
+                || compute_key_rotation_commitment(
+                    &keys.classical_pubkey,
+                    &keys.pq_pubkey,
+                    keys.classical_role,
+                    keys.pq_role,
+                    next_epoch,
+                ) != manifest.report_hash
+            {
+                return Err("invalid key rotation transition or commitment".into());
+            }
+        }
+        _ => return Err("unsupported policy operation".into()),
+    }
+    Ok(())
+}
+
 fn policy_hard_fail(detail: String) -> PolicyOutcome {
     PolicyOutcome {
         check: CheckResult::fail("policy_binding", detail),
         failure: PolicyFailureKind::Hard,
     }
+}
+
+// A local journal can only downgrade certainty. It cannot prove execution.
+fn journal_check(
+    bytes: &[u8],
+    receipt: Option<&ReceiptRecord>,
+    observed: Option<&TxOutcome>,
+) -> Option<CheckResult> {
+    let mut lines = std::str::from_utf8(bytes).unwrap_or_default().lines();
+    let hash = lines.next().unwrap_or_default();
+    if !is_valid_tx_hash(hash)
+        || lines.next().is_some()
+        || observed.is_some_and(|tx| tx.tx_hash != hash)
+        || receipt.is_some_and(|r| r.tx_hash != hash)
+    {
+        return Some(CheckResult::fail(
+            "ledger_receipt",
+            "failed, ambiguous or inconsistent submission journal",
+        ));
+    }
+    (observed.is_none() && receipt.is_none()).then(|| {
+        CheckResult::not_checked(
+            "ledger_receipt",
+            format!("transaction {hash} requires reconciliation"),
+        )
+    })
 }
 
 fn verify_ledger_receipt(
@@ -900,9 +1118,13 @@ fn verify_ledger_receipt(
     packet_receipt: Option<&ReceiptRecord>,
     receipt_parse_err: Option<&str>,
     observed: Option<&TxOutcome>,
+    journal: Option<&[u8]>,
 ) -> CheckResult {
     if let Some(err) = receipt_parse_err {
         return CheckResult::fail("ledger_receipt", format!("invalid receipt.json: {err}"));
+    }
+    if let Some(check) = journal.and_then(|bytes| journal_check(bytes, packet_receipt, observed)) {
+        return check;
     }
 
     let (Some(manifest), Some(manifest_digest)) = (manifest, manifest_digest) else {
@@ -934,12 +1156,35 @@ fn verify_ledger_receipt(
         };
     };
 
-    validate_observed_tx(tx, manifest, packet_receipt)
+    if manifest.operation != OperationKind::ContractUpgrade {
+        return CheckResult::fail(
+            "ledger_receipt",
+            "live policy-transition verification requires post-transition policy evidence",
+        );
+    }
+    validate_observed_tx(tx, manifest, manifest_digest, packet_receipt)
+}
+
+fn release_event_matches(raw: &str, target: &str, digest: &str) -> bool {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let body = &event["body"]["v0"];
+    event["contract_id"] == target
+        && event["type"] == "contract"
+        && body["topics"][0]["symbol"] == "release_executed"
+        && body["data"]["map"].as_array().is_some_and(|entries| {
+            let mut digests = entries
+                .iter()
+                .filter(|e| e["key"]["symbol"] == "manifest_digest");
+            digests.next().is_some_and(|e| e["val"]["bytes"] == digest) && digests.next().is_none()
+        })
 }
 
 fn validate_observed_tx(
     tx: &TxOutcome,
     manifest: &ReleaseManifestV1,
+    manifest_digest: Digest32,
     packet_receipt: Option<&ReceiptRecord>,
 ) -> CheckResult {
     if !is_valid_tx_hash(&tx.tx_hash) {
@@ -965,8 +1210,24 @@ fn validate_observed_tx(
             "TxOutcome is missing a confirmed ledger sequence",
         );
     };
-    if ledger == 0 {
-        return CheckResult::fail("ledger_receipt", "TxOutcome ledger sequence cannot be 0");
+    if ledger == 0 || ledger > manifest.expires_at_ledger {
+        return CheckResult::fail(
+            "ledger_receipt",
+            "TxOutcome ledger is zero or after manifest expiry",
+        );
+    }
+
+    let target = stellar_strkey::Contract(manifest.target_contract_id.0).to_string();
+    let digest = hex::encode(manifest_digest.0);
+    if !tx
+        .events
+        .iter()
+        .any(|event| release_event_matches(event, &target, &digest))
+    {
+        return CheckResult::fail(
+            "ledger_receipt",
+            "missing matching release execution event in transaction",
+        );
     }
 
     if let Some(receipt) = packet_receipt {
@@ -1053,8 +1314,8 @@ fn validate_stored_receipt(
     if !is_valid_tx_hash(&receipt.tx_hash) {
         return Err("receipt.json tx_hash is not a valid 32-byte hex hash".to_owned());
     }
-    if receipt.ledger == 0 {
-        return Err("receipt.json ledger sequence must be greater than 0".to_owned());
+    if receipt.ledger == 0 || receipt.ledger > manifest.expires_at_ledger {
+        return Err("receipt.json ledger is zero or after manifest expiry".to_owned());
     }
     if receipt.status == ReleaseStatus::Rejected {
         return Err("receipt.json records Rejected status".to_owned());
@@ -1148,5 +1409,9 @@ fn compute_overall_status(inputs: &StatusInputs<'_>) -> ReleaseStatus {
         };
     }
 
-    ReleaseStatus::Ready
+    if inputs.submission_recorded {
+        ReleaseStatus::Submitted
+    } else {
+        ReleaseStatus::Ready
+    }
 }

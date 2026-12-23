@@ -21,6 +21,9 @@ clap.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true
+stellar-strkey.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

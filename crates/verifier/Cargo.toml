@@ -12,6 +12,8 @@ chivyxgurad-crypto.workspace = true
 chivyxgurad-evidence.workspace = true
 chivyxgurad-stellar.workspace = true
 hex.workspace = true
+serde_json.workspace = true
+stellar-strkey.workspace = true
 thiserror.workspace = true
 
 [lints]

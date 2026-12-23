@@ -6,6 +6,12 @@ pub const RELEASE_DOMAIN_V1: &[u8; 22] = b"CHIVYXGURAD/RELEASE/V1";
 /// Exact domain separation prefix for `SpaceEvidenceManifestV1` payloads (29 bytes).
 pub const SPACE_EVIDENCE_DOMAIN_V1: &[u8; 29] = b"CHIVYXGURAD/SPACE-EVIDENCE/V1";
 
+/// Domain prefix for P1 key-rotation commitment preimages (27 bytes).
+pub const KEY_ROTATION_COMMITMENT_DOMAIN_V1: &[u8; 27] = b"CHIVYXGURAD/KEY-ROTATION/V1";
+
+/// Domain prefix for P1 independent reviewer attestation messages (33 bytes).
+pub const REVIEW_ATTESTATION_DOMAIN_V1: &[u8; 33] = b"CHIVYXGURAD/REVIEW-ATTESTATION/V1";
+
 /// Domain prefix used when deriving a 32-byte Ed25519 [`crate::KeyId`].
 pub const KEY_ID_ED25519_DOMAIN_V1: &[u8; 29] = b"CHIVYXGURAD/KEY-ID/ED25519/V1";
 

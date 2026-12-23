@@ -134,6 +134,12 @@ pub struct ContractPolicy {
     pub current_version: u32,
     /// Whether releases are currently frozen.
     pub frozen: bool,
+    /// Ordered independent Ed25519 review keys.
+    #[serde(default, with = "serde_helpers::reviewer_keys")]
+    pub reviewer_pubkeys: Vec<[u8; 32]>,
+    /// Minimum number of reviewer signatures.
+    #[serde(default)]
+    pub reviewer_threshold: u32,
 }
 
 impl ContractPolicy {
@@ -170,6 +176,18 @@ impl ContractPolicy {
             context: "ContractPolicy.pq_role".to_owned(),
             details: format!("unknown role code {}", self.pq_role),
         })?;
+        if self.reviewer_pubkeys.len() > 8
+            || usize::try_from(self.reviewer_threshold)
+                .map_or(true, |threshold| threshold > self.reviewer_pubkeys.len())
+            || self.reviewer_pubkeys.iter().enumerate().any(|(i, key)| {
+                key == &self.classical_pubkey || self.reviewer_pubkeys[..i].contains(key)
+            })
+        {
+            return Err(StellarError::UnexpectedOutput {
+                context: "ContractPolicy.reviewer_pubkeys".into(),
+                details: "invalid or non-independent reviewer policy".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -226,6 +244,30 @@ pub(crate) mod serde_helpers {
         ) -> Result<[u8; 32], D::Error> {
             let s = String::deserialize(deserializer)?;
             decode_exact_32(&s).map_err(de::Error::custom)
+        }
+    }
+
+    pub(crate) mod reviewer_keys {
+        use super::{Deserializer, Serializer, de, decode_exact_32};
+        use serde::{Deserialize, Serialize};
+
+        pub(crate) fn serialize<S: Serializer>(
+            keys: &[[u8; 32]],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            keys.iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<[u8; 32]>, D::Error> {
+            Vec::<String>::deserialize(deserializer)?
+                .iter()
+                .map(|s| decode_exact_32(s).map_err(de::Error::custom))
+                .collect()
         }
     }
 

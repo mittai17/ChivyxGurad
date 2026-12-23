@@ -6,7 +6,7 @@ use std::path::Path;
 
 use chivyxgurad_protocol::ReleaseManifestV1;
 
-use crate::metadata::{BuildInfo, ManifestView, PolicyPublic, ReceiptRecord};
+use crate::metadata::{BuildInfo, ManifestView, PolicyAuthorization, PolicyPublic, ReceiptRecord};
 use crate::report::DiffReport;
 use crate::{
     CLASSICAL_SIG_BYTES, EvidenceError, MANIFEST_BIN_BYTES, MAX_JSON_METADATA_BYTES,
@@ -25,12 +25,16 @@ pub const FILE_CANDIDATE_WASM: &str = "candidate.wasm";
 pub const FILE_CLASSICAL_SIG: &str = "classical-signature.bin";
 /// Post-quantum ML-DSA-65 signature filename.
 pub const FILE_PQ_SIG: &str = "pq-signature.bin";
+/// Local submission journal: a transaction hash, optionally followed by FAILED.
+pub const FILE_SUBMISSION: &str = "submission.txt";
 /// Public policy metadata filename.
 pub const FILE_POLICY_PUBLIC: &str = "policy-public.json";
 /// On-chain execution receipt filename.
 pub const FILE_RECEIPT: &str = "receipt.json";
 /// Build provenance metadata filename.
 pub const FILE_BUILD_INFO: &str = "build-info.json";
+/// Reviewer attestations and rotation commitment preimage.
+pub const FILE_POLICY_AUTHORIZATION: &str = "policy-authorization.json";
 
 /// Portable directory-backed release packet enforcing bounded file sizes on read and write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,8 @@ pub struct ReleasePacket {
     pub build_info_bytes: Option<Vec<u8>>,
     /// Parsed build metadata if `build-info.json` is present.
     pub build_info: Option<BuildInfo>,
+    /// Additional reviewer and rotation evidence when supplied.
+    pub policy_authorization: Option<PolicyAuthorization>,
 }
 
 impl ReleasePacket {
@@ -74,6 +80,7 @@ impl ReleasePacket {
             receipt: None,
             build_info_bytes: None,
             build_info: None,
+            policy_authorization: None,
         }
     }
 
@@ -153,6 +160,13 @@ impl ReleasePacket {
             (None, None)
         };
 
+        let authorization_path = dir.join(FILE_POLICY_AUTHORIZATION);
+        let policy_authorization = if path_exists_checked(&authorization_path)? {
+            let bytes = read_bounded_file(&authorization_path, MAX_JSON_METADATA_BYTES)?;
+            Some(PolicyAuthorization::from_json_bytes(&bytes)?)
+        } else {
+            None
+        };
         Ok(Self {
             manifest_bytes,
             manifest,
@@ -165,6 +179,7 @@ impl ReleasePacket {
             receipt,
             build_info_bytes,
             build_info,
+            policy_authorization,
         })
     }
 
@@ -203,6 +218,12 @@ impl ReleasePacket {
         }
         if let Some(bytes) = self.resolved_build_info_bytes()? {
             fs::write(dir.join(FILE_BUILD_INFO), bytes)?;
+        }
+        if let Some(authorization) = &self.policy_authorization {
+            fs::write(
+                dir.join(FILE_POLICY_AUTHORIZATION),
+                authorization.to_canonical_json()?,
+            )?;
         }
 
         Ok(())
@@ -308,7 +329,7 @@ fn path_exists_checked(path: &Path) -> Result<bool, EvidenceError> {
 /// or cannot be read.
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, EvidenceError> {
     let sym_meta = fs::symlink_metadata(path)?;
-    if sym_meta.file_type().is_symlink() {
+    if !sym_meta.file_type().is_file() {
         return Err(EvidenceError::InsecureFileType {
             path: path.display().to_string(),
         });
@@ -511,6 +532,8 @@ mod tests {
             current_wasm_hash: [0x20; 32],
             current_version: 1,
             frozen: false,
+            reviewer_pubkeys: Vec::new(),
+            reviewer_threshold: 0,
         };
         policy_public.validate_key_ids().expect("valid key ids");
 

@@ -110,6 +110,24 @@ Both classical and post-quantum signatures sign the **exact 340-byte canonical `
 
 All state transitions in Soroban are atomic: if step 14, 15, or 17 traps or returns an error, all storage writes and events are rolled back by the Soroban host.
 
+### P1 policy authorization
+
+No manifest bytes, offsets, or discriminants change. Upgrades with a configured reviewer
+threshold also require that many distinct pinned Ed25519 reviewers. Each reviewer signs
+`b"CHIVYXGURAD/REVIEW-ATTESTATION/V1" || SHA-256(manifest.bin)`. A reviewer index selects
+one pinned key. The classical approval key cannot appear in the roster.
+
+Freeze, unfreeze, and rotation use the pre-transition epoch and next sequence, keep both
+WASM digest fields equal to the current executable, preserve `target_version`, and require
+zero `build_commitment`. Freeze and unfreeze require zero `report_hash`. Rotation puts
+`SHA-256(b"CHIVYXGURAD/KEY-ROTATION/V1" || new_ed25519_pk || new_mldsa65_pk ||
+new_classical_role_u32_be || new_pq_role_u32_be || next_policy_epoch_u64_be)` in `report_hash`.
+Both currently pinned hybrid keys and the threshold authorize the transition. Successful
+transitions advance the sequence and epoch; receipts refer to the authorizing epoch.
+
+See [ADR 004](decisions/ADR-004-p1-policy-authorization.md) and the
+[P1 domain vectors](../fixtures/test-vectors/policy_v1_golden.txt).
+
 ---
 
 ## 5. Reserved `SpaceEvidenceManifestV1` (Section 25.9, Exact 308 Bytes)

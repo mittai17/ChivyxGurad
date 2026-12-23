@@ -16,6 +16,9 @@ use crate::{EvidenceError, MAX_JSON_METADATA_BYTES, ReleaseStatus};
 /// Current supported schema version for metadata JSON files.
 pub const METADATA_SCHEMA_VERSION: u16 = 1;
 
+/// Maximum independent reviewer keys supported by the release gate.
+pub const MAX_POLICY_REVIEWERS: usize = 8;
+
 /// Public hybrid signer and gate policy metadata (`policy-public.json`).
 ///
 /// Contains strictly public keys, key IDs, roles, and contract identifiers — never secret keys.
@@ -67,15 +70,20 @@ pub struct PolicyPublic {
     pub current_version: u32,
     /// Whether policy releases are currently frozen.
     pub frozen: bool,
+    /// Ordered independent Ed25519 review keys. Empty in legacy snapshots.
+    #[serde(default)]
+    pub reviewer_pubkeys: Vec<[u8; 32]>,
+    /// Minimum number of distinct reviewer signatures.
+    #[serde(default)]
+    pub reviewer_threshold: u32,
 }
 
 impl PolicyPublic {
-    /// Verifies that `classical_key_id` and `pq_key_id` match the domain-separated hashes
-    /// of `classical_pubkey` and `pq_pubkey`.
+    /// Verifies hybrid key IDs and the bounded, independent reviewer roster.
     ///
     /// # Errors
     ///
-    /// Returns [`EvidenceError::InvalidBinding`] if either key ID does not match its public key.
+    /// Returns [`EvidenceError::InvalidBinding`] if an ID or reviewer configuration is invalid.
     pub fn validate_key_ids(&self) -> Result<(), EvidenceError> {
         let expected_classical = compute_ed25519_key_id(&self.classical_pubkey);
         if expected_classical.0 != self.classical_key_id {
@@ -87,6 +95,17 @@ impl PolicyPublic {
         if expected_pq.0 != self.pq_key_id {
             return Err(EvidenceError::InvalidBinding {
                 detail: "pq_key_id does not match pq_pubkey".to_owned(),
+            });
+        }
+        if self.reviewer_pubkeys.len() > MAX_POLICY_REVIEWERS
+            || usize::try_from(self.reviewer_threshold)
+                .map_or(true, |threshold| threshold > self.reviewer_pubkeys.len())
+            || self.reviewer_pubkeys.iter().enumerate().any(|(i, key)| {
+                key == &self.classical_pubkey || self.reviewer_pubkeys[..i].contains(key)
+            })
+        {
+            return Err(EvidenceError::InvalidBinding {
+                detail: "invalid or non-independent reviewer policy".into(),
             });
         }
         Ok(())
@@ -105,7 +124,7 @@ impl PolicyPublic {
     ///
     /// # Errors
     ///
-    /// Returns [`EvidenceError`] if `bytes` is oversized, invalid JSON, or wrong schema version.
+    /// Rejects oversized or invalid JSON, incorrect schema version, and partial reviewer policy.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, EvidenceError> {
         let parsed: Self = parse_bounded_metadata(bytes, "policy-public.json")?;
         if parsed.schema_version != METADATA_SCHEMA_VERSION {
@@ -114,8 +133,88 @@ impl PolicyPublic {
                 version: parsed.schema_version,
             });
         }
+        let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+        if raw.get("reviewer_pubkeys").is_some() != raw.get("reviewer_threshold").is_some() {
+            return Err(EvidenceError::InvalidBinding {
+                detail: "partial reviewer policy fields".into(),
+            });
+        }
         Ok(parsed)
     }
+}
+
+/// Additional public approval evidence for reviewer thresholds and key rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyAuthorization {
+    /// Evidence schema version.
+    pub schema_version: u16,
+    /// Independent Ed25519 approvals over the domain-separated manifest digest.
+    pub reviewers: Vec<ReviewerApproval>,
+    /// Required only for key rotation.
+    pub replacement_keys: Option<ReplacementKeys>,
+}
+
+impl PolicyAuthorization {
+    /// Parses bounded P1 authorization evidence.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed, oversized, unsupported, or excessive reviewer entries.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, EvidenceError> {
+        let value: Self = parse_bounded_metadata(bytes, "policy-authorization.json")?;
+        if value.schema_version != METADATA_SCHEMA_VERSION {
+            return Err(EvidenceError::UnsupportedSchemaVersion {
+                kind: "PolicyAuthorization",
+                version: value.schema_version,
+            });
+        }
+        if value.reviewers.len() > MAX_POLICY_REVIEWERS {
+            return Err(EvidenceError::InvalidBinding {
+                detail: "too many reviewer approvals".into(),
+            });
+        }
+        Ok(value)
+    }
+
+    /// Serializes P1 authorization evidence as bounded canonical JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvidenceError`] on serialization or invalid data.
+    pub fn to_canonical_json(&self) -> Result<Vec<u8>, EvidenceError> {
+        let bytes = serialize_bounded_metadata(self, "policy-authorization.json")?;
+        Self::from_json_bytes(&bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// One publicly verifiable independent review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerApproval {
+    /// Zero-based index into the policy's ordered reviewer keys.
+    pub reviewer_index: u32,
+    /// A 64-byte Ed25519 signature encoded in hexadecimal.
+    pub signature_hex: String,
+}
+
+/// New hybrid public keys and roles committed to by a key rotation manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementKeys {
+    /// Replacement Ed25519 public key.
+    #[serde(with = "hex32")]
+    pub classical_pubkey: [u8; 32],
+    /// Replacement ML-DSA-65 public key.
+    #[serde(with = "hex_mldsa65_pk")]
+    pub pq_pubkey: [u8; MLDSA65_PUBKEY_LEN],
+    /// Replacement classical signing role.
+    #[serde(with = "role_serde")]
+    pub classical_role: SignerRole,
+    /// Replacement post-quantum signing role.
+    #[serde(with = "role_serde")]
+    pub pq_role: SignerRole,
 }
 
 /// On-chain release execution receipt (`receipt.json`).

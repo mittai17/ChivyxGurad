@@ -3,13 +3,14 @@
 #![no_std]
 
 use chivyxgurad_guard_interface::{
-    GuardError, PolicyConfig, ReleaseReceipt, TTL_BUMP_THRESHOLD, TTL_BUMP_TO,
+    GuardError, PolicyConfig, ReleaseReceipt, ReviewerAttestation, TTL_BUMP_THRESHOLD, TTL_BUMP_TO,
     build_release_receipt, compute_ed25519_key_id, compute_mldsa65_key_id, extract_contract_id,
-    verify_and_record_release,
+    validate_reviewer_pubkeys, verify_and_record_key_rotation,
+    verify_and_record_release_with_attestations,
 };
 use chivyxgurad_protocol::{MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN, SignerRole};
 use soroban_sdk::{
-    Address, Bytes, BytesN, Env, contract, contractevent, contractimpl, contracttype,
+    Address, Bytes, BytesN, Env, Vec, contract, contractevent, contractimpl, contracttype,
 };
 
 /// Storage keys for [`ReleaseGateContract`].
@@ -27,11 +28,15 @@ pub(crate) enum GateDataKey {
     reason = "soroban_sdk #[contract], #[contractevent], and #[contractimpl] generate undocumented items"
 )]
 mod contract_entrypoint {
+    use chivyxgurad_guard_interface::{ReviewerConfig, RotationKeys, decode_stored_policy};
+    use chivyxgurad_protocol::OperationKind;
+
     use super::{
         Address, Bytes, BytesN, Env, GateDataKey, GuardError, MLDSA65_PUBKEY_LEN, MLDSA65_SIG_LEN,
-        PolicyConfig, ReleaseReceipt, SignerRole, TTL_BUMP_THRESHOLD, TTL_BUMP_TO,
-        build_release_receipt, compute_ed25519_key_id, compute_mldsa65_key_id, contract,
-        contractevent, contractimpl, extract_contract_id, verify_and_record_release,
+        PolicyConfig, ReleaseReceipt, ReviewerAttestation, SignerRole, TTL_BUMP_THRESHOLD,
+        TTL_BUMP_TO, Vec, build_release_receipt, compute_ed25519_key_id, compute_mldsa65_key_id,
+        contract, contractevent, contractimpl, extract_contract_id, validate_reviewer_pubkeys,
+        verify_and_record_key_rotation, verify_and_record_release_with_attestations,
     };
 
     /// Event emitted when the standalone release gate policy is initialized.
@@ -88,9 +93,39 @@ mod contract_entrypoint {
             initial_wasm_hash: BytesN<32>,
             initial_version: u32,
         ) -> Result<(), GuardError> {
+            Self::initialize_with_reviewers(
+                env,
+                target_contract,
+                admin_ed25519,
+                admin_mldsa65,
+                initial_wasm_hash,
+                initial_version,
+                ReviewerConfig {
+                    pubkeys: Vec::new(env),
+                    threshold: 0,
+                },
+            )
+        }
+
+        /// Initializes the one-time immutable gate policy with independent reviewer keys.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`GuardError::AlreadyInitialized`], [`GuardError::TargetMismatch`], or
+        /// [`GuardError::InvalidReviewerAttestation`] for invalid reviewer configuration.
+        pub fn initialize_with_reviewers(
+            env: &Env,
+            target_contract: Address,
+            admin_ed25519: BytesN<32>,
+            admin_mldsa65: BytesN<MLDSA65_PUBKEY_LEN>,
+            initial_wasm_hash: BytesN<32>,
+            initial_version: u32,
+            reviewers: ReviewerConfig,
+        ) -> Result<(), GuardError> {
             if env.storage().instance().has(&GateDataKey::Policy) {
                 return Err(GuardError::AlreadyInitialized);
             }
+            validate_reviewer_pubkeys(&reviewers.pubkeys, reviewers.threshold, &admin_ed25519)?;
 
             let gate_id = extract_contract_id(env, &env.current_contract_address())?;
             let target_id = extract_contract_id(env, &target_contract)?;
@@ -111,6 +146,8 @@ mod contract_entrypoint {
                 current_wasm_hash: initial_wasm_hash,
                 current_version: initial_version,
                 frozen: false,
+                reviewer_pubkeys: reviewers.pubkeys,
+                reviewer_threshold: reviewers.threshold,
             };
 
             env.storage().instance().set(&GateDataKey::Policy, &policy);
@@ -135,10 +172,12 @@ mod contract_entrypoint {
         ///
         /// Returns [`GuardError::NotInitialized`] if the gate has not been initialized.
         pub fn policy(env: &Env) -> Result<PolicyConfig, GuardError> {
-            env.storage()
+            let raw = env
+                .storage()
                 .instance()
                 .get(&GateDataKey::Policy)
-                .ok_or(GuardError::NotInitialized)
+                .ok_or(GuardError::NotInitialized)?;
+            decode_stored_policy(env, &raw)
         }
 
         /// Verifies hybrid Ed25519 + ML-DSA-65 authorization over `manifest`, advances
@@ -158,17 +197,123 @@ mod contract_entrypoint {
             classical_sig: &BytesN<64>,
             pq_sig: &BytesN<MLDSA65_SIG_LEN>,
         ) -> Result<ReleaseReceipt, GuardError> {
-            let mut policy: PolicyConfig = env
-                .storage()
-                .instance()
-                .get(&GateDataKey::Policy)
-                .ok_or(GuardError::NotInitialized)?;
+            Self::record_release_reviewed(env, manifest, classical_sig, pq_sig, &Vec::new(env))
+        }
 
-            let decoded =
-                verify_and_record_release(env, &mut policy, manifest, classical_sig, pq_sig)?;
-            let receipt = build_release_receipt(env, manifest, &decoded);
+        /// Verifies hybrid authorization plus independent reviewer attestations and records
+        /// the upgrade approval receipt without changing the target executable.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`GuardError::NotInitialized`] or any fail-closed verification error.
+        ///
+        /// # Panics
+        ///
+        /// Traps in the Soroban host if any signature fails verification.
+        pub fn record_release_reviewed(
+            env: &Env,
+            manifest: &Bytes,
+            classical_sig: &BytesN<64>,
+            pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+            reviewer_attestations: &Vec<ReviewerAttestation>,
+        ) -> Result<ReleaseReceipt, GuardError> {
+            Self::record_operation(
+                env,
+                manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+                OperationKind::ContractUpgrade,
+            )
+        }
 
-            env.storage().instance().set(&GateDataKey::Policy, &policy);
+        /// Freezes upgrade approvals and advances the epoch under hybrid authorization.
+        ///
+        /// # Errors
+        ///
+        /// Returns a [`GuardError`] for a wrong operation, invalid policy transition, or
+        /// failed policy checks.
+        ///
+        /// # Panics
+        ///
+        /// Traps in the Soroban host if a signature fails verification.
+        pub fn freeze_policy(
+            env: &Env,
+            manifest: &Bytes,
+            classical_sig: &BytesN<64>,
+            pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+            reviewer_attestations: &Vec<ReviewerAttestation>,
+        ) -> Result<ReleaseReceipt, GuardError> {
+            Self::record_operation(
+                env,
+                manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+                OperationKind::PolicyFreeze,
+            )
+        }
+
+        /// Unfreezes upgrade approvals and advances the epoch under hybrid authorization.
+        ///
+        /// # Errors
+        ///
+        /// Returns a [`GuardError`] for a wrong operation, invalid policy transition, or
+        /// failed policy checks.
+        ///
+        /// # Panics
+        ///
+        /// Traps in the Soroban host if a signature fails verification.
+        pub fn unfreeze_policy(
+            env: &Env,
+            manifest: &Bytes,
+            classical_sig: &BytesN<64>,
+            pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+            reviewer_attestations: &Vec<ReviewerAttestation>,
+        ) -> Result<ReleaseReceipt, GuardError> {
+            Self::record_operation(
+                env,
+                manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+                OperationKind::PolicyUnfreeze,
+            )
+        }
+
+        fn record_operation(
+            env: &Env,
+            manifest: &Bytes,
+            classical_sig: &BytesN<64>,
+            pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+            reviewer_attestations: &Vec<ReviewerAttestation>,
+            operation: OperationKind,
+        ) -> Result<ReleaseReceipt, GuardError> {
+            let mut policy = Self::policy(env)?;
+
+            let decoded = verify_and_record_release_with_attestations(
+                env,
+                &mut policy,
+                manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+            )?;
+            if decoded.operation != operation {
+                return Err(GuardError::UnsupportedOperation);
+            }
+            Ok(Self::persist_receipt(env, manifest, &policy, &decoded))
+        }
+
+        fn persist_receipt(
+            env: &Env,
+            manifest: &Bytes,
+            policy: &PolicyConfig,
+            decoded: &chivyxgurad_protocol::ReleaseManifestV1,
+        ) -> ReleaseReceipt {
+            let receipt = build_release_receipt(env, manifest, decoded);
+
+            env.storage().instance().set(&GateDataKey::Policy, policy);
             env.storage()
                 .instance()
                 .extend_ttl(TTL_BUMP_THRESHOLD, TTL_BUMP_TO);
@@ -188,7 +333,42 @@ mod contract_entrypoint {
             }
             .publish(env);
 
-            Ok(receipt)
+            receipt
+        }
+
+        /// Authenticates a key rotation with the current hybrid keys and reviewer threshold,
+        /// records a receipt, increments the policy epoch, and replaces pinned keys/roles.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`GuardError::NotInitialized`], [`GuardError::InvalidRotation`], or any
+        /// fail-closed verification error.
+        ///
+        /// # Panics
+        ///
+        /// Traps in the Soroban host if any signature fails verification.
+        pub fn rotate_keys(
+            env: &Env,
+            manifest: &Bytes,
+            classical_sig: &BytesN<64>,
+            pq_sig: &BytesN<MLDSA65_SIG_LEN>,
+            reviewer_attestations: &Vec<ReviewerAttestation>,
+            replacement: &RotationKeys,
+        ) -> Result<ReleaseReceipt, GuardError> {
+            let mut policy = Self::policy(env)?;
+            let decoded = verify_and_record_key_rotation(
+                env,
+                &mut policy,
+                manifest,
+                classical_sig,
+                pq_sig,
+                reviewer_attestations,
+                &replacement.classical_pubkey,
+                &replacement.pq_pubkey,
+                replacement.classical_role,
+                replacement.pq_role,
+            )?;
+            Ok(Self::persist_receipt(env, manifest, &policy, &decoded))
         }
 
         /// Returns a stored [`ReleaseReceipt`] for `release_seq`, if recorded.
@@ -377,6 +557,84 @@ mod tests {
                 .try_verify_and_record_release(&bytes, &ed_sig, &ml_sig),
             Err(Ok(GuardError::StaleSequence))
         );
+    }
+
+    #[test]
+    fn hybrid_freeze_and_unfreeze_require_the_matching_entrypoint() {
+        let fixture = setup_gate();
+        let initial = fixture.client.policy();
+        let reviewers = Vec::new(&fixture.env);
+        let mut freeze = build_manifest(&fixture, 1, initial.current_version);
+        freeze.operation = OperationKind::PolicyFreeze;
+        freeze.new_wasm_hash = freeze.expected_prev_wasm_hash;
+        freeze.report_hash = Digest32::zero();
+        freeze.build_commitment = Digest32::zero();
+        let (bytes, ed, pq) = sign(&fixture, &freeze);
+        assert_eq!(
+            fixture
+                .client
+                .try_verify_and_record_release(&bytes, &ed, &pq),
+            Err(Ok(GuardError::UnsupportedOperation))
+        );
+        let mut bad_ed = ed.to_array();
+        bad_ed[0] ^= 1;
+        assert!(
+            fixture
+                .client
+                .try_freeze_policy(
+                    &bytes,
+                    &BytesN::from_array(&fixture.env, &bad_ed),
+                    &pq,
+                    &reviewers
+                )
+                .is_err(),
+            "freeze must require the classical approval"
+        );
+        assert_eq!(fixture.client.policy(), initial);
+        assert_eq!(fixture.client.release_receipt(&1), None);
+
+        let receipt = fixture.client.freeze_policy(&bytes, &ed, &pq, &reviewers);
+        assert_eq!(fixture.client.release_receipt(&1), Some(receipt));
+        let frozen = fixture.client.policy();
+        assert!(frozen.frozen, "valid hybrid freeze did not take effect");
+        assert_eq!(frozen.policy_epoch, 2);
+        assert_eq!(frozen.last_release_seq, 1);
+        let mut upgrade = build_manifest(&fixture, 2, 2);
+        upgrade.policy_epoch = 2;
+        let (bytes, ed, pq) = sign(&fixture, &upgrade);
+        assert_eq!(
+            fixture
+                .client
+                .try_verify_and_record_release(&bytes, &ed, &pq),
+            Err(Ok(GuardError::PolicyFrozen))
+        );
+        assert_eq!(fixture.client.policy(), frozen);
+        assert_eq!(fixture.client.release_receipt(&2), None);
+
+        let unfreeze = ReleaseManifestV1 {
+            operation: OperationKind::PolicyUnfreeze,
+            release_seq: 2,
+            policy_epoch: 2,
+            ..freeze
+        };
+        let (bytes, ed, pq) = sign(&fixture, &unfreeze);
+        assert_eq!(
+            fixture
+                .client
+                .try_freeze_policy(&bytes, &ed, &pq, &reviewers),
+            Err(Ok(GuardError::UnsupportedOperation))
+        );
+        assert_eq!(fixture.client.policy(), frozen);
+        assert_eq!(fixture.client.release_receipt(&2), None);
+
+        let receipt = fixture.client.unfreeze_policy(&bytes, &ed, &pq, &reviewers);
+        assert_eq!(fixture.client.release_receipt(&2), Some(receipt));
+        let resumed = fixture.client.policy();
+        assert!(!resumed.frozen, "valid hybrid unfreeze did not take effect");
+        assert_eq!(resumed.policy_epoch, 3);
+        assert_eq!(resumed.last_release_seq, 2);
+        assert_eq!(resumed.current_wasm_hash, initial.current_wasm_hash);
+        assert_eq!(resumed.current_version, initial.current_version);
     }
 
     #[test]

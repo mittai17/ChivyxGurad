@@ -11,10 +11,11 @@ crate-type = ["lib", "cdylib"]
 
 [features]
 default = []
-# Variant selection: default = V1. If both features are active (e.g. --all-features),
-# `corrected-v2` takes precedence over `buggy-v2` so builds remain conflict-free.
+# Variant selection: corrected-v3 > corrected-v2 > buggy-v2 > default V1.
 buggy-v2 = []
 corrected-v2 = []
+# Second corrected upgrade fixture used in the cross-version test.
+corrected-v3 = []
 
 [dependencies]
 soroban-sdk.workspace = true

@@ -1,0 +1,9 @@
+[
+  {"name":"absent", "sections":[], "expected":[null,null]},
+  {"name":"protocol-30-release", "sections":[[0,0,0,0,0,0,0,30,0,0,0,0]], "expected":[30,0]},
+  {"name":"protocol-30-pre-release", "sections":[[0,0,0,0,0,0,0,30,0,0,0,3]], "expected":[30,3]},
+  {"name":"empty-section", "sections":[[]], "expected":[null,null]},
+  {"name":"truncated-version", "sections":[[0,0,0,0,0,0,0,30]], "error":"invalid Soroban env meta XDR"},
+  {"name":"duplicate-version", "sections":[[0,0,0,0,0,0,0,30,0,0,0,0,0,0,0,0,0,0,0,30,0,0,0,0]], "error":"duplicate Soroban interface version"},
+  {"name":"conflicting-sections", "sections":[[0,0,0,0,0,0,0,30,0,0,0,0],[0,0,0,0,0,0,0,31,0,0,0,0]], "error":"duplicate Soroban interface version"}
+]

@@ -5,8 +5,9 @@ pub mod keyfile;
 pub mod mldsa;
 
 use chivyxgurad_protocol::{
-    Digest32, KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1, KeyId, MLDSA65_PUBKEY_LEN,
-    NetworkId32,
+    Digest32, KEY_ID_ED25519_DOMAIN_V1, KEY_ID_MLDSA65_DOMAIN_V1,
+    KEY_ROTATION_COMMITMENT_DOMAIN_V1, KeyId, MLDSA65_PUBKEY_LEN, NetworkId32,
+    REVIEW_ATTESTATION_DOMAIN_V1, SignerRole,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -71,6 +72,39 @@ pub fn compute_network_id(passphrase: &str) -> NetworkId32 {
     NetworkId32(sha256(passphrase.as_bytes()).0)
 }
 
+/// Computes the P1 key-rotation commitment binding new public keys, roles, and epoch.
+///
+/// The commitment layout is domain-separated and big-endian:
+/// `KEY_ROTATION_COMMITMENT_DOMAIN_V1 || new_ed25519 || new_ml_dsa_65 ||
+/// new_classical_role (u32 BE) || new_pq_role (u32 BE) || new_policy_epoch (u64 BE)`.
+pub fn compute_key_rotation_commitment(
+    new_classical_pubkey: &[u8; 32],
+    new_pq_pubkey: &[u8; MLDSA65_PUBKEY_LEN],
+    new_classical_role: SignerRole,
+    new_pq_role: SignerRole,
+    new_policy_epoch: u64,
+) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_ROTATION_COMMITMENT_DOMAIN_V1);
+    hasher.update(new_classical_pubkey);
+    hasher.update(new_pq_pubkey);
+    hasher.update(u32::from(new_classical_role.to_u8()).to_be_bytes());
+    hasher.update(u32::from(new_pq_role.to_u8()).to_be_bytes());
+    hasher.update(new_policy_epoch.to_be_bytes());
+    Digest32(hasher.finalize().into())
+}
+
+/// Computes the domain-separated message signed by independent reviewer keys.
+///
+/// The signed message is `REVIEW_ATTESTATION_DOMAIN_V1 || SHA-256(manifest_bytes)`.
+pub fn compute_reviewer_attestation_message(manifest_bytes: &[u8]) -> [u8; 65] {
+    let digest = sha256(manifest_bytes);
+    let mut message = [0_u8; 65];
+    message[..33].copy_from_slice(REVIEW_ATTESTATION_DOMAIN_V1);
+    message[33..].copy_from_slice(&digest.0);
+    message
+}
+
 /// Derives a domain-separated [`KeyId`] for a 32-byte Ed25519 public key.
 pub fn compute_ed25519_key_id(pubkey: &[u8; 32]) -> KeyId {
     let mut hasher = Sha256::new();
@@ -111,5 +145,47 @@ mod tests {
         assert_ne!(ed_id.0, sha256(&ed_pk).0);
         assert_ne!(pq_id.0, sha256(&pq_pk).0);
         assert_ne!(ed_id, pq_id);
+    }
+
+    #[test]
+    fn p1_rotation_commitment_and_reviewer_message_are_domain_separated() {
+        let ed = [0x11_u8; 32];
+        let pq = [0x22_u8; MLDSA65_PUBKEY_LEN];
+        let a = compute_key_rotation_commitment(
+            &ed,
+            &pq,
+            SignerRole::Maintainer,
+            SignerRole::SecurityReviewer,
+            2,
+        );
+        let b = compute_key_rotation_commitment(
+            &ed,
+            &pq,
+            SignerRole::Maintainer,
+            SignerRole::SecurityReviewer,
+            3,
+        );
+        assert_ne!(a, b, "epoch must be bound into the rotation commitment");
+        let mut pq2 = pq;
+        pq2[0] ^= 1;
+        assert_ne!(
+            a,
+            compute_key_rotation_commitment(
+                &ed,
+                &pq2,
+                SignerRole::Maintainer,
+                SignerRole::SecurityReviewer,
+                2,
+            ),
+            "new PQ public key must be bound into the rotation commitment"
+        );
+
+        let message = compute_reviewer_attestation_message(&[0xAA; 340]);
+        assert_eq!(&message[..33], REVIEW_ATTESTATION_DOMAIN_V1);
+        assert_ne!(
+            message,
+            compute_reviewer_attestation_message(&[0xAB; 340]),
+            "manifest digest must be bound into reviewer attestation"
+        );
     }
 }

@@ -14,5 +14,10 @@ soroban-sdk = { workspace = true, features = ["testutils"] }
 wasmparser.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+ml-dsa.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true

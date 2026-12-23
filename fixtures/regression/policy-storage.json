@@ -1,0 +1,10 @@
+{
+  "layouts": [
+    {"name":"current", "omit":[], "accepted":true},
+    {"name":"complete-legacy", "omit":["reviewer_pubkeys","reviewer_threshold"], "accepted":true},
+    {"name":"missing-reviewer-keys", "omit":["reviewer_pubkeys"], "accepted":false},
+    {"name":"missing-reviewer-threshold", "omit":["reviewer_threshold"], "accepted":false},
+    {"name":"incomplete-legacy", "omit":["reviewer_pubkeys","reviewer_threshold","policy_epoch"], "accepted":false}
+  ],
+  "migration_counter_values": [0, 16]
+}
