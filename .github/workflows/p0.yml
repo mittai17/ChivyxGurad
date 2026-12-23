@@ -1,0 +1,220 @@
+name: P0 release checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev
+
+      - name: Check pinned toolchain
+        run: |
+          rustup show active-toolchain
+          rustup target list --installed
+          cargo fmt --all -- --check
+          cargo check --locked -p chivyxgurad-protocol --no-default-features --target wasm32v1-none
+
+      - name: Install pinned Stellar CLI (Protocol 30)
+        run: |
+          if ! command -v stellar >/dev/null 2>&1 || [[ "$(stellar --version | head -n1)" != "stellar 30.1.0 "* ]]; then
+            cargo install stellar-cli --version 30.1.0 --locked
+          fi
+          stellar --version
+
+      - name: Clippy checks (default and all features)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Feature-matrix tests for demo-target
+        run: |
+          cargo test --locked -p chivyxgurad-demo-target
+          cargo test --locked -p chivyxgurad-demo-target --features buggy-v2
+          cargo test --locked -p chivyxgurad-demo-target --features corrected-v2
+          cargo test --locked -p chivyxgurad-demo-target --features corrected-v3
+
+      - name: Full workspace tests and documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo test --locked --workspace
+          cargo doc --locked --workspace --no-deps
+
+      - name: Reproducible Soroban WASM builds and metadata
+        run: |
+          mkdir -p artifacts/wasm artifacts/repro-check
+          stellar contract build --locked
+
+          stellar contract build --locked --package chivyxgurad-release-gate --out-dir artifacts/wasm
+
+          stellar contract build --locked --package chivyxgurad-demo-target --out-dir artifacts/wasm
+          mv artifacts/wasm/chivyxgurad_demo_target.wasm artifacts/wasm/chivyxgurad_demo_target_v1.wasm
+
+          stellar contract build --locked --package chivyxgurad-demo-target --features buggy-v2 --out-dir artifacts/wasm
+          mv artifacts/wasm/chivyxgurad_demo_target.wasm artifacts/wasm/chivyxgurad_demo_target_buggy_v2.wasm
+
+          stellar contract build --locked --package chivyxgurad-demo-target --features corrected-v2 --out-dir artifacts/wasm
+          mv artifacts/wasm/chivyxgurad_demo_target.wasm artifacts/wasm/chivyxgurad_demo_target_corrected_v2.wasm
+
+          stellar contract build --locked --package chivyxgurad-demo-target --features corrected-v3 --out-dir artifacts/wasm
+          mv artifacts/wasm/chivyxgurad_demo_target.wasm artifacts/wasm/chivyxgurad_demo_target_corrected_v3.wasm
+
+          # Verify deterministic rebuild byte-equality for release-gate and demo-target V1
+          stellar contract build --locked --package chivyxgurad-release-gate --out-dir artifacts/repro-check
+          stellar contract build --locked --package chivyxgurad-demo-target --out-dir artifacts/repro-check
+          cmp -s artifacts/wasm/chivyxgurad_release_gate.wasm artifacts/repro-check/chivyxgurad_release_gate.wasm
+          cmp -s artifacts/wasm/chivyxgurad_demo_target_v1.wasm artifacts/repro-check/chivyxgurad_demo_target.wasm
+          rm -rf artifacts/repro-check
+
+          (cd artifacts/wasm && sha256sum *.wasm) > artifacts/SHA256SUMS
+          cat artifacts/SHA256SUMS
+
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess
+
+          git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          rustc_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          stellar_cli_version = subprocess.check_output(["stellar", "--version"], text=True).splitlines()[0].strip()
+          cargo_lock_digest = hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest()
+
+          artifacts = {
+              "release-gate": "artifacts/wasm/chivyxgurad_release_gate.wasm",
+              "demo-target-v1": "artifacts/wasm/chivyxgurad_demo_target_v1.wasm",
+              "demo-target-buggy-v2": "artifacts/wasm/chivyxgurad_demo_target_buggy_v2.wasm",
+              "demo-target-corrected-v2": "artifacts/wasm/chivyxgurad_demo_target_corrected_v2.wasm",
+              "demo-target-corrected-v3": "artifacts/wasm/chivyxgurad_demo_target_corrected_v3.wasm",
+          }
+          for label, path_str in artifacts.items():
+              artifact_sha256 = hashlib.sha256(pathlib.Path(path_str).read_bytes()).hexdigest()
+              doc = {
+                  "schema_version": 1,
+                  "git_commit": git_commit,
+                  "rustc_version": rustc_version,
+                  "stellar_cli_version": stellar_cli_version,
+                  "cargo_lock_digest": cargo_lock_digest,
+                  "artifact_sha256": artifact_sha256,
+                  "target_triple": "wasm32v1-none",
+                  "profile": "release",
+              }
+              out = pathlib.Path(f"artifacts/build-info-{label}.json")
+              out.write_text(json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: p0-reproducible-wasm-artifacts
+          path: artifacts/
+          if-no-files-found: error
+
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check git whitespace, conflict markers, and deterministic secret patterns
+        run: |
+          git diff --check
+          git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 HEAD -- ':!ChivyxGurad_Master_Plan.md'
+
+          if git ls-files | grep -E '(^local-keys/|\.(key|pem|sk|secret)$|^\.env(\.|$))' | grep -v '^\.env\.example$'; then
+            echo "Forbidden key or environment file tracked in git" >&2
+            exit 1
+          fi
+
+          if git grep -nE 'BEGIN ([A-Z ]+ )?PRIVATE KEY'; then
+            echo "Private key header detected in tracked files" >&2
+            exit 1
+          fi
+
+          if git grep -nE 'S[A-Z2-7]{55}' | grep -v 'SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; then
+            echo "Potential Stellar secret seed detected in tracked files" >&2
+            exit 1
+          fi
+
+      - name: Scan git history with pinned gitleaks (v8.30.1)
+        run: |
+          GITLEAKS_VERSION="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --no-banner --redact
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+
+      - name: Dependency audit (pinned cargo-audit 0.23.0)
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1 || [[ "$(cargo audit --version)" != *"0.23.0"* ]]; then
+            cargo install cargo-audit --version 0.23.0 --locked
+          fi
+          set +e
+          cargo audit
+          audit_rc=$?
+          set -e
+          cargo audit --no-fetch --json > cargo-audit.json || true
+          python3 - <<'PY'
+          import json, sys
+
+          with open("cargo-audit.json", "r", encoding="utf-8") as fh:
+              report = json.load(fh)
+
+          # Upstream soroban-sdk 30.1.0 / soroban-env-host 30.0.1 lock these two
+          # host-side transitive advisories; see SECURITY.md and docs/limitations.md.
+          documented_upstream = {"RUSTSEC-2026-0387", "RUSTSEC-2026-0620"}
+          vulns = report.get("vulnerabilities", {}).get("list", [])
+          unexpected = [
+              f"{v['advisory']['id']} ({v['package']['name']} {v['package']['version']})"
+              for v in vulns
+              if v.get("advisory", {}).get("id") not in documented_upstream
+          ]
+          if unexpected:
+              print("Unexpected RustSec vulnerabilities:", ", ".join(unexpected), file=sys.stderr)
+              sys.exit(1)
+          if vulns:
+              found = [
+                  f"{v['advisory']['id']} ({v['package']['name']} {v['package']['version']})"
+                  for v in vulns
+              ]
+              print("Only documented upstream-locked advisories present:", ", ".join(found))
+          else:
+              print("Zero RustSec vulnerabilities found.")
+          PY
+          if [ "$audit_rc" -ne 0 ]; then
+            echo "::notice::cargo audit exited $audit_rc due solely to documented upstream-locked soroban-sdk 30.1.0 advisories."
+          fi
+          rm -f cargo-audit.json
