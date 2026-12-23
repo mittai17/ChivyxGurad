@@ -14,7 +14,9 @@ path = "src/main.rs"
 chivyxgurad-protocol = { workspace = true, features = ["std"] }
 chivyxgurad-evidence.workspace = true
 chivyxgurad-verifier.workspace = true
-dioxus.workspace = true
+dioxus = { workspace = true, features = ["ssr"] }
+anyhow.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true
