@@ -19,6 +19,8 @@ Tooling installed in CI matches the pinned workspace toolchain:
 - `cargo-audit` `0.23.0` (`--locked`)
 - `gitleaks` `v8.30.1` (`linux_x64` tarball verified against SHA-256 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`)
 
+The Linux Stellar CLI source build uses `hidapi` with the `libudev` backend. Both workflows install Ubuntu's `libudev-dev` package so `pkg-config` can locate the headers and `.pc` file. The [first public run](https://github.com/mittai17/ChivyxGurad/actions/runs/51487357394) passed its security job but stopped at Stellar CLI installation before the hosted tests. A separate public clone reproduced the exact demo WASMs and passed 112 workspace tests, both Clippy modes, and warning-free rustdoc locally; that does not turn the first hosted run into a pass.
+
 ## P0 Workflow Coverage (`.github/workflows/p0.yml`)
 
 Triggered on `push` and `pull_request` across two jobs:

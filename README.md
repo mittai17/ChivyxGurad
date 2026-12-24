@@ -208,3 +208,5 @@ See the [P0 handoff](docs/p0-handoff.md), [P1 handoff](docs/p1-handoff.md), [P2 
 ## License
 
 Project-owned source is licensed under [Apache-2.0](LICENSE). Third-party components retain their own licenses; see [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+
+For contribution and issue guidance, see [CONTRIBUTING.md](CONTRIBUTING.md). See [CHANGELOG.md](CHANGELOG.md) for release scope.

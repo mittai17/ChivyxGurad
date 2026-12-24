@@ -14,4 +14,4 @@
 
 ## Reporting a Vulnerability
 
-Please report security issues privately to the repository maintainers rather than opening a public issue with exploit details against active deployments.
+Use [GitHub private vulnerability reporting](https://github.com/mittai17/ChivyxGurad/security/advisories/new). Include the affected commit, environment, expected and observed behavior, and redacted evidence. Do not open a public issue with sensitive details, send credentials, or reproduce a finding against a live deployment.

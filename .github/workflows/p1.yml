@@ -43,6 +43,7 @@ jobs:
             libxdo-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libudev-dev \
             libssl-dev
           if ! command -v stellar >/dev/null 2>&1 || [[ "$(stellar --version | head -n1)" != "stellar 30.1.0 "* ]]; then
             cargo install stellar-cli --version 30.1.0 --locked

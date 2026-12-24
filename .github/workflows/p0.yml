@@ -39,6 +39,7 @@ jobs:
             libxdo-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libudev-dev \
             libssl-dev
 
       - name: Check pinned toolchain

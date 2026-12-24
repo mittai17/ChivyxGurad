@@ -35,4 +35,6 @@ The audit gate refreshed the official RustSec database and reported the followin
 | [RUSTSEC-2024-0429](https://rustsec.org/advisories/RUSTSEC-2024-0429.html) | `glib 0.18.5` | Studio's Linux GTK stack |
 | [RUSTSEC-2026-0717](https://rustsec.org/advisories/RUSTSEC-2026-0717.html) | `tao 0.34.8` | Dioxus Desktop windowing; `--export-html` does not open a native window |
 
-Track compatible upstream Soroban and Dioxus releases. Do not force incompatible leaf versions into the lockfile. When updating, re-run the locked audit, hybrid signature interoperability, and Protocol 30 build checks.
+The two CI exceptions apply only to the exact tuples listed in [the workflow](../.github/workflows/p0.yml), not to future versions or other advisories. RustSec lists `crypto-bigint >=0.7.6` and `curve25519-dalek >=5.1.0` as patched. These major-version changes need compatible updates through the Soroban host's `elliptic-curve` and `ed25519-dalek` dependency families; upgrading the direct signer alone does not remove the old copies from the resolved host graph.
+
+The audit does not list patched versions for the four unmaintained packages. For the unsoundness warnings it lists GLib `>=0.20.0`, Tao `>=0.37.2`, and patched `rand` ranges (`0.8.6` or later in the 0.8 line, `0.9.3` or later in the 0.9 line, or `>=0.10.1`). Track compatible upstream Soroban, Wry, and Dioxus releases rather than forcing incompatible leaf versions. Re-run the locked audit, hybrid signature interoperability, and Protocol 30 build checks after any dependency change.
