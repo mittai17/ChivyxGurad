@@ -1,17 +1,17 @@
-//! Command Center: release pipeline, contract state, hybrid authorization, findings, and activity.
+//! Command Center: release pipeline, hybrid authorization visualization, contract state, and evidence artifacts.
 
 use chivyxgurad_evidence::{InterfaceCompatibility, ScenarioStatus};
 use chivyxgurad_protocol::EvidenceVerdict;
 use chivyxgurad_verifier::CheckStatus;
 use dioxus::prelude::*;
 
-use crate::components::{
-    CheckBadge, EmptyPanel, HashCode, NoticeBanner, ReadinessBadge, ScreenHeader, StatusBadge,
-};
+use crate::components::{CheckBadge, EmptyPanel, HashCode, HashDisplay, StatusBadge};
+use crate::icons::{UiIcon, UiIconKind};
 use crate::model::{
-    LoadedWorkspace, Screen, StatusTone, StudioStatus, SubmissionJournal, format_role,
-    testnet_tx_url,
+    ArtifactPresence, LoadedWorkspace, Screen, StatusTone, StudioStatus, SubmissionJournal,
+    format_role, testnet_tx_url,
 };
+use crate::trust_viz::HybridTrustVisualization;
 
 const COMPLETE: &str = "complete";
 const FAILED: &str = "failed";
@@ -19,50 +19,45 @@ const PENDING: &str = "pending";
 const ACTIVE: &str = "active";
 
 struct PipelineStep {
-    label: &'static str,
+    label: String,
     state: &'static str,
     status: &'static str,
-    tone: StatusTone,
     note: String,
 }
 
 impl PipelineStep {
-    fn done(label: &'static str, note: impl Into<String>) -> Self {
+    fn done(label: impl Into<String>, note: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             state: COMPLETE,
             status: "Done",
-            tone: StatusTone::Success,
             note: note.into(),
         }
     }
 
-    fn failed(label: &'static str, note: impl Into<String>) -> Self {
+    fn failed(label: impl Into<String>, note: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             state: FAILED,
             status: "Failed",
-            tone: StatusTone::Danger,
             note: note.into(),
         }
     }
 
-    fn pending(label: &'static str, note: impl Into<String>) -> Self {
+    fn pending(label: impl Into<String>, status: &'static str, note: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             state: PENDING,
-            status: "Pending",
-            tone: StatusTone::Neutral,
+            status,
             note: note.into(),
         }
     }
 
-    fn active(label: &'static str, status: &'static str, note: impl Into<String>) -> Self {
+    fn active(label: impl Into<String>, status: &'static str, note: impl Into<String>) -> Self {
         Self {
-            label,
+            label: label.into(),
             state: ACTIVE,
             status,
-            tone: StatusTone::Warn,
             note: note.into(),
         }
     }
@@ -84,7 +79,7 @@ pub(crate) fn OverviewScreen(
     let receipt = workspace.active_receipt();
     let diff = workspace.active_diff_report();
     let iface = workspace.active_interface_report();
-    let inventory = workspace.algorithm_inventory();
+    let verification = workspace.verification.as_ref();
 
     let contract_id_display = policy
         .and_then(|policy| policy.target_contract_strkey.clone())
@@ -114,76 +109,182 @@ pub(crate) fn OverviewScreen(
                 .map(|manifest| format!("{}", stellar_strkey::Contract(manifest.gate_contract_id)))
         });
 
-    let protocol_version = iface
-        .and_then(|report| {
-            report
-                .candidate_protocol_version
-                .or(report.baseline_protocol_version)
-        })
-        .map_or_else(
-            || "Unavailable (no interface report)".to_owned(),
-            |version| format!("Soroban protocol {version} (from interface report)"),
-        );
+    let protocol_version = iface.and_then(|report| {
+        report
+            .candidate_protocol_version
+            .or(report.baseline_protocol_version)
+    });
 
     let pipeline = build_pipeline(&workspace, policy, manifest, receipt, diff, iface);
     let issues = collect_issues(&workspace);
     let findings = collect_findings(diff, iface);
 
-    rsx! {
-        ScreenHeader { screen: Screen::Overview, status }
+    let classical_status = verification.map(|v| v.classical_signature.status);
+    let pq_status = verification.map(|v| v.pq_signature.status);
+    let binding_status = verification.map(|v| v.policy_binding.status);
+    let and_policy_status = match (classical_status, pq_status) {
+        (Some(CheckStatus::Pass), Some(CheckStatus::Pass)) => CheckStatus::Pass,
+        (Some(CheckStatus::Fail), _) | (_, Some(CheckStatus::Fail)) => CheckStatus::Fail,
+        _ => CheckStatus::NotChecked,
+    };
+    let is_live_verified = verification.is_some_and(|v| v.is_verified);
 
-        NoticeBanner {
-            tone: if status == StudioStatus::Verified { StatusTone::Success } else { StatusTone::Neutral },
-            title: "Local release evidence workspace".to_owned(),
-            body: status.explanation().to_owned(),
-        }
-
-        if status == StudioStatus::Unavailable {
-            EmptyPanel {
-                title: "No evidence loaded".to_owned(),
-                reason: "Enter a release packet directory, comparison report (report.json), interface report, or indexed event page in the source bar above to inspect real verification state.".to_owned(),
-                command_hint: "chivyxgurad --network testnet --target <C...> --source <ALIAS> release prepare --candidate <WASM> --expires-at-ledger <N> --out <PACKET_DIR>".to_owned(),
-            }
-        } else {
-            section { class: "panel",
-                div { class: "panel-header",
-                    h2 { "Release verification pipeline" }
-                    span { class: "muted", "Derived only from loaded local evidence" }
+    if status == StudioStatus::Unavailable {
+        return rsx! {
+            div { class: "bento-empty-grid",
+                EmptyPanel {
+                    title: "No evidence loaded".to_owned(),
+                    reason: "Load a local release packet directory, differential report (report.json), interface report, or indexed event page to inspect offline assurance posture.".to_owned(),
+                    command_hint: "chivyxgurad --network testnet --target <C...> --source <ALIAS> release prepare --candidate <WASM> --expires-at-ledger <N> --out <PACKET_DIR>".to_owned(),
                 }
-                ol { class: "release-pipeline",
-                    for step in &pipeline {
-                        li { class: "pipeline-step {step.state}",
-                            span { class: "pipeline-label", "{step.label}" }
-                            span { class: "badge badge-sm {step.tone.css_class()}", "{step.status}" }
-                            p { "{step.note}" }
-                        }
+                section { class: "panel hero-viz-empty-card",
+                    div { class: "panel-header",
+                        h2 { "Hybrid authorization" }
+                        span { class: "badge badge-sm tone-neutral", "Awaiting packet" }
+                    }
+                    HybridTrustVisualization {
+                        classical: None,
+                        post_quantum: None,
+                        policy_binding: None,
                     }
                 }
-                p { class: "muted pipeline-footnote",
-                    "Signed covers contract-level hybrid authorization only. The Stellar transaction envelope is authorized separately; Verified requires independent live Testnet reconciliation."
+            }
+        };
+    }
+
+    rsx! {
+        // Horizontally connected 7-step release pipeline
+        section { class: "panel pipeline-panel",
+            div { class: "panel-header",
+                div { class: "panel-title-cluster",
+                    h2 { "Release verification pipeline" }
+                    span { class: "panel-meta", "Derived from local evidence" }
+                }
+                StatusBadge { status }
+            }
+            ol { class: "release-pipeline-track",
+                for (idx, step) in pipeline.iter().enumerate() {
+                    li { class: "pipeline-node {step.state}", title: "{step.note}",
+                        if idx < pipeline.len() - 1 {
+                            span {
+                                class: if step.state == COMPLETE { "pipeline-connector done" } else { "pipeline-connector" },
+                                "aria-hidden": "true",
+                            }
+                        }
+                        div { class: "pipeline-node-head",
+                            span { class: "pipeline-node-icon {step.state}", "aria-hidden": "true",
+                                match step.state {
+                                    COMPLETE => rsx! { UiIcon { kind: UiIconKind::CheckCircle } },
+                                    FAILED => rsx! { UiIcon { kind: UiIconKind::AlertTriangle } },
+                                    _ => rsx! { UiIcon { kind: UiIconKind::ClockPending } },
+                                }
+                            }
+                            span { class: "pipeline-node-label", "{step.label}" }
+                        }
+                        span { class: "pipeline-node-sub", "{step.status}" }
+                    }
                 }
             }
+            p { class: "muted pipeline-footnote",
+                "Signed covers contract-level hybrid authorization only. Stellar transaction auth is separate; Verified requires independent live reconciliation."
+            }
+        }
 
-            div { class: "grid-2",
-                section { class: "panel",
-                    div { class: "panel-header",
-                        h2 { "Network & observed contract state" }
+        // Main Asymmetric Bento Grid: Hero Hybrid Authorization (left) + Target & Evidence Stack (right)
+        div { class: "bento-hero-grid",
+            // Wide Main Hero Panel: Hybrid authorization + 3D quantum trust visualization
+            section { class: "panel bento-hybrid-hero",
+                div { class: "hybrid-hero-left",
+                    div { class: "hybrid-hero-head",
+                        h2 { "Hybrid authorization" }
+                        p { class: "muted hybrid-hero-sub",
+                            "Contract-level dual-signature policy over the 340-byte canonical manifest."
+                        }
+                    }
+
+                    div { class: "hybrid-indicators",
+                        div { class: "indicator-row",
+                            div { class: "indicator-label-group",
+                                span { class: "indicator-title", "AND policy signatures" }
+                                span { class: "indicator-sub", "Ed25519 + ML-DSA-65 required" }
+                            }
+                            CheckBadge { status: and_policy_status }
+                        }
+                        div { class: "indicator-row",
+                            div { class: "indicator-label-group",
+                                span { class: "indicator-title", "Policy binding" }
+                                span { class: "indicator-sub", "Epoch, sequence & key IDs pinned" }
+                            }
+                            CheckBadge { status: binding_status.unwrap_or(CheckStatus::NotChecked) }
+                        }
+                    }
+
+                    div { class: "hybrid-role-pills",
+                        span { class: "algo-role-pill",
+                            span { class: "trust-dot trust-dot-lav", "aria-hidden": "true" }
+                            span { "Ed25519" }
+                            span { class: "muted",
+                                if let Some(policy) = policy {
+                                    "· {format_role(policy.classical_role)}"
+                                } else if let Some(manifest) = manifest {
+                                    "· {format_role(manifest.classical_role)}"
+                                }
+                            }
+                        }
+                        span { class: "algo-role-pill",
+                            span { class: "trust-dot trust-dot-cyan", "aria-hidden": "true" }
+                            span { "ML-DSA-65" }
+                            span { class: "muted",
+                                if let Some(policy) = policy {
+                                    "· {format_role(policy.pq_role)}"
+                                } else if let Some(manifest) = manifest {
+                                    "· {format_role(manifest.pq_role)}"
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "hybrid-hero-footer",
                         button {
                             class: "btn-link",
                             r#type: "button",
-                            onclick: move |_| on_navigate.call(Screen::Explorer),
-                            "Open contract explorer"
+                            onclick: move |_| on_navigate.call(Screen::Policy),
+                            "View policy →"
+                        }
+                        button {
+                            class: "btn-link btn-link-muted",
+                            r#type: "button",
+                            onclick: move |_| on_navigate.call(Screen::Quantum),
+                            "Quantum posture"
                         }
                     }
-                    dl { class: "kv-grid",
-                        dt { "Network context" }
-                        dd { "{network}" }
-                        dt { "Protocol support" }
-                        dd { "{protocol_version}" }
+                }
+
+                div { class: "hybrid-hero-right",
+                    HybridTrustVisualization {
+                        classical: classical_status,
+                        post_quantum: pq_status,
+                        policy_binding: binding_status,
+                    }
+                }
+            }
+
+            // Right Stack: Observed Target & Ledger + Evidence List
+            div { class: "bento-side-stack",
+                section { class: "panel",
+                    div { class: "panel-header",
+                        h2 { "Target & recorded state" }
+                        if is_live_verified {
+                            span { class: "badge badge-sm tone-success", "Live status — Verified" }
+                        } else {
+                            span { class: "badge badge-sm tone-neutral", "Live status — Not checked" }
+                        }
+                    }
+                    dl { class: "kv-grid kv-dense",
                         dt { "Target contract" }
                         dd {
                             if let Some(target) = &contract_id_display {
-                                HashCode { hex_value: target.clone() }
+                                HashCode { hex_value: target.clone(), display: Some(HashDisplay::Compact) }
                             } else {
                                 span { class: "muted", "Unavailable" }
                             }
@@ -191,185 +292,44 @@ pub(crate) fn OverviewScreen(
                         dt { "Gate contract" }
                         dd {
                             if let Some(gate) = &gate_id_display {
-                                HashCode { hex_value: gate.clone() }
+                                HashCode { hex_value: gate.clone(), display: Some(HashDisplay::Compact) }
                             } else {
                                 span { class: "muted", "Unavailable" }
                             }
                         }
-                        dt { "Policy snapshot executable" }
+                        dt { "Recorded ledger" }
                         dd {
-                            if let Some(policy) = policy {
-                                HashCode { hex_value: hex::encode(policy.current_wasm_hash) }
-                            } else if let Some(observed) = receipt.and_then(|receipt| receipt.observed_wasm_hash) {
-                                HashCode { hex_value: hex::encode(observed) }
+                            if let Some(receipt) = receipt {
+                                div { class: "ledger-inline",
+                                    code { class: "ledger-num", "{receipt.ledger}" }
+                                    span { class: "badge badge-sm tone-neutral", "Receipt recorded" }
+                                }
                             } else {
-                                span { class: "muted", "Unavailable" }
+                                span { class: "muted", "Not recorded" }
                             }
                         }
-                        dt { "Version / release sequence" }
+                        dt { "Evidence scope" }
                         dd {
+                            span { "{workspace.network_context()}" }
+                            if let Some(version) = protocol_version {
+                                span { " · Soroban P{version}" }
+                            }
                             if let Some(policy) = policy {
-                                {format!(
-                                    "v{} · last seq {} · epoch {}",
-                                    policy.current_version,
-                                    policy.last_release_seq,
-                                    policy.policy_epoch
-                                )}
+                                span { class: "muted",
+                                    " · policy snapshot: v{policy.current_version} · seq {policy.last_release_seq} · epoch {policy.policy_epoch}"
+                                }
                             } else if let Some(manifest) = manifest {
-                                {format!(
-                                    "v{} · manifest seq {} · epoch {}",
-                                    manifest.target_version,
-                                    manifest.release_seq,
-                                    manifest.policy_epoch
-                                )}
-                            } else {
-                                span { class: "muted", "Unavailable" }
-                            }
-                        }
-                        dt { "Freeze state" }
-                        dd {
-                            if let Some(policy) = policy {
-                                if policy.frozen {
-                                    span { class: "badge badge-sm tone-danger", "Frozen" }
-                                } else {
-                                    span { class: "badge badge-sm tone-success", "Active" }
+                                span { class: "muted",
+                                    " · manifest target: v{manifest.target_version} · seq {manifest.release_seq} · epoch {manifest.policy_epoch}"
                                 }
-                            } else {
-                                span { class: "muted", "Unknown (no policy-public.json)" }
-                            }
-                        }
-                    }
-                }
-
-                section { class: "panel",
-                    div { class: "panel-header",
-                        h2 { "Hybrid authorization" }
-                        button {
-                            class: "btn-link",
-                            r#type: "button",
-                            onclick: move |_| on_navigate.call(Screen::Quantum),
-                            "Quantum security center"
-                        }
-                    }
-                    if let Some(verification) = &workspace.verification {
-                        ul { class: "check-list",
-                            li { class: "check-row",
-                                span { class: "check-name", "Ed25519 classical signature" }
-                                CheckBadge { status: verification.classical_signature.status }
-                            }
-                            li { class: "check-row",
-                                span { class: "check-name", "ML-DSA-65 post-quantum signature" }
-                                CheckBadge { status: verification.pq_signature.status }
-                            }
-                            li { class: "check-row",
-                                span { class: "check-name", "Policy binding" }
-                                CheckBadge { status: verification.policy_binding.status }
-                            }
-                        }
-                    } else {
-                        p { class: "muted",
-                            "No signed release packet loaded. Algorithm readiness below is inventory only, not an approval result."
-                        }
-                    }
-                    table { class: "data-table",
-                        thead {
-                            tr {
-                                th { "Algorithm" }
-                                th { "Role" }
-                                th { "Readiness" }
-                            }
-                        }
-                        tbody {
-                            tr {
-                                td { "Ed25519 (classical)" }
-                                td {
-                                    if let Some(policy) = policy {
-                                        "{format_role(policy.classical_role)}"
-                                    } else if let Some(manifest) = manifest {
-                                        "{format_role(manifest.classical_role)}"
-                                    } else {
-                                        span { class: "muted", "Unavailable" }
-                                    }
-                                }
-                                td {
-                                    if let Some(row) = inventory.first() {
-                                        ReadinessBadge { level: row.readiness }
-                                    } else {
-                                        span { class: "muted", "Unavailable" }
-                                    }
-                                }
-                            }
-                            tr {
-                                td { "ML-DSA-65 (FIPS 204)" }
-                                td {
-                                    if let Some(policy) = policy {
-                                        "{format_role(policy.pq_role)}"
-                                    } else if let Some(manifest) = manifest {
-                                        "{format_role(manifest.pq_role)}"
-                                    } else {
-                                        span { class: "muted", "Unavailable" }
-                                    }
-                                }
-                                td {
-                                    if let Some(row) = inventory.get(1) {
-                                        ReadinessBadge { level: row.readiness }
-                                    } else {
-                                        span { class: "muted", "Unavailable" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    p { class: "muted",
-                        "Hybrid AND-policy applies to contract-level release approval. Outer Stellar account transaction authorization is separate."
-                    }
-                }
-            }
-
-            div { class: "grid-2",
-                section { class: "panel",
-                    div { class: "panel-header",
-                        h2 { "Latest loaded release" }
-                        button {
-                            class: "btn-link",
-                            r#type: "button",
-                            onclick: move |_| on_navigate.call(Screen::Release),
-                            "Inspect release"
-                        }
-                    }
-                    dl { class: "kv-grid",
-                        dt { "Release status" }
-                        dd { StatusBadge { status } }
-                        dt { "Release sequence / version" }
-                        dd {
-                            if let Some(manifest) = manifest {
-                                {format!(
-                                    "seq #{} -> target v{} (epoch {})",
-                                    manifest.release_seq, manifest.target_version, manifest.policy_epoch
-                                )}
-                            } else if let Some(receipt) = receipt {
-                                {format!(
-                                    "seq #{} -> target v{} (epoch {})",
-                                    receipt.release_seq, receipt.target_version, receipt.policy_epoch
-                                )}
-                            } else {
-                                span { class: "muted", "No manifest or receipt loaded" }
                             }
                         }
                         dt { "Candidate WASM" }
                         dd {
                             if let Some(manifest) = manifest {
-                                HashCode { hex_value: hex::encode(manifest.new_wasm_hash) }
+                                HashCode { hex_value: hex::encode(manifest.new_wasm_hash), display: Some(HashDisplay::Compact) }
                             } else if let Some(receipt) = receipt {
-                                HashCode { hex_value: hex::encode(receipt.new_wasm_hash) }
-                            } else {
-                                span { class: "muted", "Unavailable" }
-                            }
-                        }
-                        dt { "Report hash" }
-                        dd {
-                            if let Some(manifest) = manifest {
-                                HashCode { hex_value: hex::encode(manifest.report_hash) }
+                                HashCode { hex_value: hex::encode(receipt.new_wasm_hash), display: Some(HashDisplay::Compact) }
                             } else {
                                 span { class: "muted", "Unavailable" }
                             }
@@ -377,17 +337,23 @@ pub(crate) fn OverviewScreen(
                         dt { "Transaction" }
                         dd {
                             if let Some(receipt) = receipt {
-                                if let Some(url) = testnet_tx_url(&network, &receipt.tx_hash) {
-                                    a { href: "{url}", target: "_blank", rel: "noopener noreferrer",
-                                        HashCode { hex_value: receipt.tx_hash.clone() }
+                                div { class: "tx-inline",
+                                    HashCode { hex_value: receipt.tx_hash.clone(), display: Some(HashDisplay::Compact) }
+                                    if let Some(url) = testnet_tx_url(&network, &receipt.tx_hash) {
+                                        a {
+                                            class: "inline-ext-link",
+                                            href: "{url}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            title: "Open transaction in Stellar Expert",
+                                            UiIcon { kind: UiIconKind::ExternalLink }
+                                        }
                                     }
-                                } else {
-                                    HashCode { hex_value: receipt.tx_hash.clone() }
                                 }
                             } else if let Some(SubmissionJournal::Pending { tx_hash } | SubmissionJournal::Failed { tx_hash }) = &workspace.submission_journal {
-                                HashCode { hex_value: tx_hash.clone() }
+                                HashCode { hex_value: tx_hash.clone(), display: Some(HashDisplay::Compact) }
                             } else {
-                                span { class: "muted", "Not submitted or no journal loaded" }
+                                span { class: "muted", "Not submitted" }
                             }
                         }
                     }
@@ -395,115 +361,174 @@ pub(crate) fn OverviewScreen(
 
                 section { class: "panel",
                     div { class: "panel-header",
-                        h2 { "Pending verification issues ({issues.len()})" }
+                        h2 { "Actual evidence" }
                         button {
                             class: "btn-link",
                             r#type: "button",
                             onclick: move |_| on_navigate.call(Screen::Verification),
-                            "Open evidence explorer"
+                            "Evidence explorer →"
                         }
                     }
-                    if issues.is_empty() {
-                        p { class: "muted", "No local verification issue was reported for the loaded evidence." }
-                    } else {
-                        ul { class: "issue-list",
-                            for (tone, message) in &issues {
-                                li {
-                                    span { class: "badge badge-sm {tone.css_class()}", "Attention" }
-                                    " {message}"
+                    ul { class: "evidence-artifact-list",
+                        li { class: "artifact-row",
+                            div { class: "artifact-id",
+                                UiIcon { kind: UiIconKind::FileCode }
+                                div {
+                                    span { class: "artifact-name", "Canonical manifest" }
+                                    span { class: "artifact-file", "manifest.bin · 340 B" }
                                 }
+                            }
+                            if verification.is_some_and(|v| v.manifest_decode.status == CheckStatus::Pass) {
+                                span { class: "badge badge-sm tone-success", "Valid" }
+                            } else if workspace.artifacts.manifest_bin == ArtifactPresence::Present {
+                                span { class: "badge badge-sm tone-danger", "Invalid" }
+                            } else {
+                                span { class: "badge badge-sm tone-neutral", "Absent" }
+                            }
+                        }
+                        li { class: "artifact-row",
+                            div { class: "artifact-id",
+                                UiIcon { kind: UiIconKind::FileText }
+                                div {
+                                    span { class: "artifact-name", "Differential report" }
+                                    span { class: "artifact-file",
+                                        if let Some(report) = diff {
+                                            {
+                                                let total = report.scenarios.len();
+                                                let passed = report.scenarios.iter().filter(|s| s.status == ScenarioStatus::Pass).count();
+                                                format!("report.json · {passed}/{total} passed")
+                                            }
+                                        } else {
+                                            "report.json"
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(report) = diff {
+                                if report.verdict == EvidenceVerdict::Passed {
+                                    span { class: "badge badge-sm tone-success", "Passed" }
+                                } else {
+                                    span { class: "badge badge-sm tone-danger", "Failed" }
+                                }
+                            } else {
+                                span { class: "badge badge-sm tone-neutral", "Absent" }
+                            }
+                        }
+                        li { class: "artifact-row",
+                            div { class: "artifact-id",
+                                UiIcon { kind: UiIconKind::Key }
+                                div {
+                                    span { class: "artifact-name", "Signatures" }
+                                    span { class: "artifact-file", "Ed25519 + ML-DSA-65" }
+                                }
+                            }
+                            CheckBadge { status: and_policy_status }
+                        }
+                        li { class: "artifact-row",
+                            div { class: "artifact-id",
+                                UiIcon { kind: UiIconKind::Receipt }
+                                div {
+                                    span { class: "artifact-name", "Recorded receipt" }
+                                    span { class: "artifact-file",
+                                        if let Some(receipt) = receipt {
+                                            {format!("receipt.json · ledger {}", receipt.ledger)}
+                                        } else {
+                                            "receipt.json"
+                                        }
+                                    }
+                                }
+                            }
+                            if is_live_verified {
+                                span { class: "badge badge-sm tone-success", "Reconciled" }
+                            } else if receipt.is_some() {
+                                span { class: "badge badge-sm tone-neutral", "Local only" }
+                            } else {
+                                span { class: "badge badge-sm tone-neutral", "Absent" }
                             }
                         }
                     }
                 }
             }
+        }
 
-            div { class: "grid-2",
-                section { class: "panel",
-                    div { class: "panel-header",
-                        h2 { "Recent security findings" }
-                        button {
-                            class: "btn-link",
-                            r#type: "button",
-                            onclick: move |_| on_navigate.call(Screen::Findings),
-                            "All findings"
+        // Bottom Asymmetric Bento Row: Verification & Interface (5fr) + Activity & Findings (7fr)
+        div { class: "bento-bottom-grid",
+            section { class: "panel",
+                div { class: "panel-header",
+                    h2 { "Intelligence & checks" }
+                    button {
+                        class: "btn-link",
+                        r#type: "button",
+                        onclick: move |_| on_navigate.call(Screen::Comparison),
+                        "Contract intelligence →"
+                    }
+                }
+                dl { class: "kv-grid kv-dense",
+                    dt { "Differential suite" }
+                    dd {
+                        if let Some(report) = diff {
+                            {
+                                let total = report.scenarios.len();
+                                let passed = report.scenarios.iter().filter(|s| s.status == ScenarioStatus::Pass).count();
+                                let failed = report.scenarios.iter().filter(|s| matches!(s.status, ScenarioStatus::Fail | ScenarioStatus::Error)).count();
+                                format!("{:?} · {passed}/{total} passed · {failed} failed", report.verdict)
+                            }
+                        } else {
+                            span { class: "muted", "No report.json loaded" }
                         }
                     }
-                    if findings.is_empty() {
-                        p { class: "muted",
-                            "No failed scenarios or interface incompatibility are present in the loaded reports. This does not prove the absence of defects."
-                        }
-                    } else {
-                        ul { class: "issue-list",
-                            for (tone, title, detail) in &findings {
-                                li {
-                                    span { class: "badge badge-sm {tone.css_class()}", "{title}" }
-                                    " {detail}"
-                                }
+                    dt { "WASM interface" }
+                    dd {
+                        if let Some(report) = iface {
+                            match report.compatibility {
+                                InterfaceCompatibility::Compatible => "COMPATIBLE (exports preserved)".to_owned(),
+                                InterfaceCompatibility::Incompatible => "INCOMPATIBLE (breaking change)".to_owned(),
+                                InterfaceCompatibility::Unverified => "UNVERIFIED (review required)".to_owned(),
+                                _ => "UNVERIFIED".to_owned(),
                             }
+                        } else {
+                            span { class: "muted", "No interface-report.json loaded" }
+                        }
+                    }
+                    dt { "Offline checks" }
+                    dd {
+                        if let Some(verification) = verification {
+                            {
+                                let passed = verification.checks().iter().filter(|check| check.status == CheckStatus::Pass).count();
+                                format!("{passed} of 7 · is_verified = {}", verification.is_verified)
+                            }
+                        } else {
+                            span { class: "muted", "Not checked" }
+                        }
+                    }
+                    dt { "Snapshot freeze state" }
+                    dd {
+                        if let Some(policy) = policy {
+                            if policy.frozen {
+                                span { class: "badge badge-sm tone-danger", "Frozen in snapshot" }
+                            } else {
+                                span { class: "badge badge-sm tone-neutral", "Not frozen in snapshot" }
+                            }
+                        } else {
+                            span { class: "muted", "Unknown" }
                         }
                     }
                 }
-
-                section { class: "panel",
-                    div { class: "panel-header",
-                        h2 { "Comparison & verification summary" }
-                        button {
-                            class: "btn-link",
-                            r#type: "button",
-                            onclick: move |_| on_navigate.call(Screen::Comparison),
-                            "Open contract intelligence"
+                if !findings.is_empty() {
+                    ul { class: "issue-list compact-issues",
+                        for (tone, title, detail) in &findings {
+                            li {
+                                span { class: "badge badge-sm {tone.css_class()}", "{title}" }
+                                " {detail}"
+                            }
                         }
                     }
-                    dl { class: "kv-grid",
-                        dt { "Differential suite" }
-                        dd {
-                            if let Some(report) = diff {
-                                {
-                                    let total = report.scenarios.len();
-                                    let passed = report.scenarios.iter().filter(|s| s.status == ScenarioStatus::Pass).count();
-                                    let failed = report.scenarios.iter().filter(|s| matches!(s.status, ScenarioStatus::Fail | ScenarioStatus::Error)).count();
-                                    format!("{:?} · {passed}/{total} passed · {failed} failed/error", report.verdict)
-                                }
-                            } else {
-                                span { class: "muted", "No report.json loaded" }
-                            }
-                        }
-                        dt { "WASM interface" }
-                        dd {
-                            if let Some(report) = iface {
-                                match report.compatibility {
-                                    InterfaceCompatibility::Compatible => "COMPATIBLE (baseline exports preserved)".to_owned(),
-                                    InterfaceCompatibility::Incompatible => "INCOMPATIBLE (breaking change)".to_owned(),
-                                    InterfaceCompatibility::Unverified => "UNVERIFIED (review required)".to_owned(),
-                                    _ => "UNVERIFIED".to_owned(),
-                                }
-                            } else {
-                                span { class: "muted", "No interface-report.json loaded" }
-                            }
-                        }
-                        dt { "Offline checks passed" }
-                        dd {
-                            if let Some(verification) = &workspace.verification {
-                                {
-                                    let passed = verification.checks().iter().filter(|check| check.status == CheckStatus::Pass).count();
-                                    format!("{passed} of 7 · is_verified = {}", verification.is_verified)
-                                }
-                            } else {
-                                span { class: "muted", "Not checked" }
-                            }
-                        }
-                        dt { "Interface specification" }
-                        dd {
-                            if let Some(report) = iface {
-                                {format!(
-                                    "{} added, {} changed, {} removed spec function(s)",
-                                    report.added_spec_functions.len(),
-                                    report.changed_spec_functions.len(),
-                                    report.removed_spec_functions.len()
-                                )}
-                            } else {
-                                span { class: "muted", "Unavailable" }
+                } else if !issues.is_empty() {
+                    ul { class: "issue-list compact-issues",
+                        for (tone, message) in issues.iter().take(2) {
+                            li {
+                                span { class: "badge badge-sm {tone.css_class()}", "Note" }
+                                " {message}"
                             }
                         }
                     }
@@ -512,12 +537,12 @@ pub(crate) fn OverviewScreen(
 
             section { class: "panel",
                 div { class: "panel-header",
-                    h2 { "Release activity & transaction history" }
+                    h2 { "Release activity & transactions" }
                     button {
                         class: "btn-link",
                         r#type: "button",
                         onclick: move |_| on_navigate.call(Screen::History),
-                        "Open transaction explorer"
+                        "Transactions →"
                     }
                 }
                 if workspace.release_history.is_empty() {
@@ -530,11 +555,11 @@ pub(crate) fn OverviewScreen(
                             thead {
                                 tr {
                                     th { "Source" }
-                                    th { "Release seq" }
-                                    th { "Version" }
+                                    th { "Seq" }
+                                    th { "Ver" }
                                     th { "Status" }
                                     th { "Ledger" }
-                                    th { "Transaction hash" }
+                                    th { "Transaction" }
                                 }
                             }
                             tbody {
@@ -565,12 +590,18 @@ pub(crate) fn OverviewScreen(
                                         }
                                         td {
                                             if let Some(tx_hash) = &entry.tx_hash {
-                                                if let Some(url) = testnet_tx_url(&network, tx_hash) {
-                                                    a { href: "{url}", target: "_blank", rel: "noopener noreferrer",
-                                                        HashCode { hex_value: tx_hash.clone() }
+                                                div { class: "tx-inline",
+                                                    HashCode { hex_value: tx_hash.clone(), display: Some(HashDisplay::Compact) }
+                                                    if let Some(url) = testnet_tx_url(&network, tx_hash) {
+                                                        a {
+                                                            class: "inline-ext-link",
+                                                            href: "{url}",
+                                                            target: "_blank",
+                                                            rel: "noopener noreferrer",
+                                                            title: "Open in Stellar Expert",
+                                                            UiIcon { kind: UiIconKind::ExternalLink }
+                                                        }
                                                     }
-                                                } else {
-                                                    HashCode { hex_value: tx_hash.clone() }
                                                 }
                                             } else {
                                                 span { class: "muted", "Not submitted" }
@@ -601,18 +632,24 @@ fn build_pipeline(
     } else if workspace.packet_dir.is_some() {
         PipelineStep::failed("Draft", "Packet has no decodable manifest")
     } else {
-        PipelineStep::pending("Draft", "No release manifest loaded")
+        PipelineStep::pending("Draft", "Pending", "No release manifest loaded")
     };
 
     let tested = match diff {
         Some(report) if report.verdict == EvidenceVerdict::Passed => {
             let total = report.scenarios.len();
             PipelineStep::done(
-                "Tested",
+                format!("Tested ({total}/{total})"),
                 format!("{total}/{total} differential scenarios passed"),
             )
         }
         Some(report) if report.verdict == EvidenceVerdict::Failed => {
+            let total = report.scenarios.len();
+            let passed = report
+                .scenarios
+                .iter()
+                .filter(|scenario| scenario.status == ScenarioStatus::Pass)
+                .count();
             let failed = report
                 .scenarios
                 .iter()
@@ -624,36 +661,18 @@ fn build_pipeline(
                 })
                 .count();
             PipelineStep::failed(
-                "Tested",
+                format!("Tested ({passed}/{total})"),
                 format!("{failed} scenario failure(s) or error(s)"),
             )
         }
         Some(_) => PipelineStep::failed("Tested", "Suite incomplete or unverified"),
-        None => PipelineStep::pending("Tested", "No report.json loaded"),
+        None => PipelineStep::pending("Tested", "Pending", "No report.json loaded"),
     };
 
-    let reviewed = match verification.map(|report| report.policy_binding.status) {
-        Some(CheckStatus::Pass) => match policy {
-            Some(policy) => PipelineStep::done(
-                "Reviewed",
-                format!(
-                    "Policy bound; reviewer threshold {} across {} key(s)",
-                    policy.reviewer_threshold,
-                    policy.reviewer_pubkeys.len()
-                ),
-            ),
-            None => PipelineStep::done("Reviewed", "Policy binding check passed"),
-        },
-        Some(CheckStatus::Fail) => PipelineStep::failed("Reviewed", "Policy binding check failed"),
-        Some(CheckStatus::NotChecked) => {
-            PipelineStep::pending("Reviewed", "Policy binding not checked")
-        }
-        None if policy.is_some() => {
-            PipelineStep::pending("Reviewed", "Policy snapshot loaded; not bound to a package")
-        }
-        None => PipelineStep::pending("Reviewed", "No policy snapshot loaded"),
-        Some(_) => PipelineStep::pending("Reviewed", "Policy binding outcome unavailable"),
-    };
+    let policy_check = policy_binding_step(
+        verification.map(|report| report.policy_binding.status),
+        policy,
+    );
 
     let signed = match verification {
         Some(report) => {
@@ -664,17 +683,67 @@ fn build_pipeline(
             } else if classical == CheckStatus::Fail || post_quantum == CheckStatus::Fail {
                 PipelineStep::failed("Signed", "A hybrid signature check failed")
             } else {
-                PipelineStep::pending("Signed", "Both hybrid signatures are not yet verified")
+                PipelineStep::pending(
+                    "Signed",
+                    "Pending",
+                    "Both hybrid signatures are not yet verified",
+                )
             }
         }
-        None => PipelineStep::pending("Signed", "No packet signature verification loaded"),
+        None => PipelineStep::pending(
+            "Signed",
+            "Pending",
+            "No packet signature verification loaded",
+        ),
     };
 
     let (submitted, executed, verified) = downstream_steps(workspace, receipt, iface);
 
     vec![
-        draft, tested, reviewed, signed, submitted, executed, verified,
+        draft,
+        tested,
+        policy_check,
+        signed,
+        submitted,
+        executed,
+        verified,
     ]
+}
+
+fn policy_binding_step(
+    binding: Option<CheckStatus>,
+    policy: Option<&chivyxgurad_evidence::PolicyPublic>,
+) -> PipelineStep {
+    match binding {
+        Some(CheckStatus::Pass) => match policy {
+            Some(policy) => PipelineStep::done(
+                "Policy binding",
+                format!(
+                    "Policy bound offline; snapshot lists reviewer threshold {} across {} key(s)",
+                    policy.reviewer_threshold,
+                    policy.reviewer_pubkeys.len()
+                ),
+            ),
+            None => PipelineStep::done("Policy binding", "Policy binding check passed"),
+        },
+        Some(CheckStatus::Fail) => {
+            PipelineStep::failed("Policy binding", "Policy binding check failed")
+        }
+        Some(CheckStatus::NotChecked) => {
+            PipelineStep::pending("Policy binding", "Pending", "Policy binding not checked")
+        }
+        None if policy.is_some() => PipelineStep::pending(
+            "Policy binding",
+            "Pending",
+            "Policy snapshot loaded; not bound to a package",
+        ),
+        None => PipelineStep::pending("Policy binding", "Pending", "No policy snapshot loaded"),
+        Some(_) => PipelineStep::pending(
+            "Policy binding",
+            "Pending",
+            "Policy binding outcome unavailable",
+        ),
+    }
 }
 
 fn downstream_steps(
@@ -691,18 +760,17 @@ fn downstream_steps(
             "Submitted",
             "Malformed submission journal requires reconciliation",
         ),
-        (Some(SubmissionJournal::Pending { .. }), None) => PipelineStep::active(
+        (Some(SubmissionJournal::Pending { .. }), _) => PipelineStep::active(
             "Submitted",
             "Pending",
             "Broadcast hash recorded; finality unconfirmed",
         ),
-        (_, Some(_)) if verification.is_some() => {
-            PipelineStep::done("Submitted", "Transaction hash recorded in packet receipt")
-        }
-        (_, Some(_)) => {
-            PipelineStep::pending("Submitted", "Standalone receipt imported; unverified")
-        }
-        _ => PipelineStep::pending("Submitted", "No transaction hash recorded"),
+        (_, Some(_)) => PipelineStep::pending(
+            "Submitted",
+            "Recorded hash",
+            "Receipt imported; submission not checked live",
+        ),
+        _ => PipelineStep::pending("Submitted", "Pending", "No transaction hash recorded"),
     };
 
     let executed = match receipt {
@@ -715,8 +783,15 @@ fn downstream_steps(
                 format!("Final ledger outcome verified at ledger {}", receipt.ledger),
             )
         }
+        Some(_)
+            if verification
+                .is_some_and(|report| report.ledger_receipt.status == CheckStatus::Fail) =>
+        {
+            PipelineStep::failed("Executed", "Ledger receipt check failed")
+        }
         Some(receipt) if verification.is_some() => PipelineStep::pending(
             "Executed",
+            "Pending check",
             format!(
                 "Receipt recorded at ledger {}; live execution not verified",
                 receipt.ledger
@@ -724,9 +799,10 @@ fn downstream_steps(
         ),
         Some(receipt) => PipelineStep::pending(
             "Executed",
+            "Pending check",
             format!("Imported receipt at ledger {}; unverified", receipt.ledger),
         ),
-        None => PipelineStep::pending("Executed", "No execution receipt loaded"),
+        None => PipelineStep::pending("Executed", "Pending", "No execution receipt loaded"),
     };
 
     let verified = match verification {
@@ -735,10 +811,12 @@ fn downstream_steps(
         }
         _ if workspace.overall_status() == StudioStatus::Superseded => PipelineStep::pending(
             "Verified",
+            "Superseded",
             "Historical release superseded by a later upgrade",
         ),
         _ => PipelineStep::pending(
             "Verified",
+            "Not checked",
             if iface.is_some() {
                 "Requires live Testnet transaction and executable reconciliation"
             } else {
@@ -773,7 +851,9 @@ fn collect_issues(workspace: &LoadedWorkspace) -> Vec<(StatusTone, String)> {
         }
     }
     for warning in &workspace.warnings {
-        issues.push((StatusTone::Warn, warning.clone()));
+        if !warning.starts_with("Offline Studio verification uses local artifacts only") {
+            issues.push((StatusTone::Warn, warning.clone()));
+        }
     }
     for error in &workspace.errors {
         issues.push((StatusTone::Danger, error.clone()));

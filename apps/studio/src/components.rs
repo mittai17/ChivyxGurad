@@ -3,15 +3,34 @@
 use chivyxgurad_verifier::CheckStatus;
 use dioxus::prelude::*;
 
-use crate::model::{ReadinessLevel, Screen, StatusTone, StudioStatus, short_hex};
+use crate::icons::{UiIcon, UiIconKind};
+use crate::model::{ReadinessLevel, Screen, StatusTone, StudioStatus, short_hex, short_identifier};
 
-/// Renders the consistent top header for each Studio screen (no kickers/eyebrows).
+/// Controls whether [`HashCode`] renders the full identifier or a compact shortened form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HashDisplay {
+    /// Show the complete public StrKey or 64-character hex digest.
+    #[default]
+    Full,
+    /// Show a truncated prefix/suffix while keeping the full value in `title` and copy action.
+    Compact,
+}
+
+/// Identifies which Stellar Expert resource type an external link targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplorerTarget {
+    /// A 64-hex Stellar transaction hash.
+    Transaction,
+    /// A `C...` Soroban contract StrKey.
+    Contract,
+}
+
+/// Renders the consistent top header for sub-screens when needed.
 #[component]
 pub(crate) fn ScreenHeader(screen: Screen, status: StudioStatus) -> Element {
     rsx! {
         div { class: "screen-header",
             div { class: "screen-title-group",
-                h1 { "{screen.title()}" }
                 p { class: "screen-subtitle", "{screen.subtitle()}" }
             }
             StatusBadge { status }
@@ -55,18 +74,36 @@ pub(crate) fn ReadinessBadge(level: ReadinessLevel) -> Element {
     }
 }
 
-/// Renders a copy control alongside a full, selectable public identifier.
+/// Renders a copy control alongside a full or compact selectable public identifier.
 #[component]
-pub(crate) fn HashCode(hex_value: String) -> Element {
+pub(crate) fn HashCode(hex_value: String, display: Option<HashDisplay>) -> Element {
     let value = hex_value.trim().to_owned();
+    let mode = display.unwrap_or_default();
+    let shown = match mode {
+        HashDisplay::Full => value.clone(),
+        HashDisplay::Compact => short_identifier(&value),
+    };
     let mut feedback = use_signal(|| None::<&'static str>);
+    let is_copied = feedback() == Some("Copied");
+    let cell_cls = match mode {
+        HashDisplay::Full => "hash-cell",
+        HashDisplay::Compact => "hash-cell hash-cell-compact",
+    };
+
     rsx! {
-        span { class: "hash-cell",
-            code { class: "hash-full", tabindex: "0", title: "{value}", "{value}" }
+        span { class: "{cell_cls}",
+            code {
+                class: if mode == HashDisplay::Compact { "hash-full hash-short" } else { "hash-full" },
+                tabindex: "0",
+                title: "{value}",
+                "{shown}"
+            }
             button {
-                class: "copy-hash",
+                class: if mode == HashDisplay::Compact { "copy-hash copy-icon-btn" } else { "copy-hash" },
                 r#type: "button",
                 "aria-label": "Copy public identifier",
+                title: if is_copied { "Copied" } else { "Copy full value" },
+                "data-copied": if is_copied { "true" } else { "false" },
                 onclick: {
                     move |_| {
                         let value = value.clone();
@@ -103,7 +140,16 @@ pub(crate) fn HashCode(hex_value: String) -> Element {
                         }
                     }
                 },
-                "Copy"
+                if mode == HashDisplay::Compact {
+                    if is_copied {
+                        UiIcon { kind: UiIconKind::Check }
+                    } else {
+                        UiIcon { kind: UiIconKind::Copy }
+                    }
+                } else {
+                    UiIcon { kind: UiIconKind::Copy }
+                    span { if is_copied { "Copied" } else { "Copy" } }
+                }
             }
             span { class: "hash-feedback", "aria-live": "polite",
                 if let Some(message) = feedback() {
@@ -114,23 +160,46 @@ pub(crate) fn HashCode(hex_value: String) -> Element {
                             value: "{value}",
                             "aria-label": "Full identifier for manual copying",
                         }
+                        "{message}"
+                    } else if mode == HashDisplay::Full {
+                        "{message}"
                     }
-                    "{message}"
                 }
             }
         }
     }
 }
 
-/// Shows a public transaction ID and an explicit explorer link for a scoped Testnet record.
+/// Shows a public transaction ID or contract ID alongside a standalone Stellar Expert link.
 #[component]
-pub(crate) fn TransactionCode(network: String, tx_hash: String) -> Element {
-    let url = crate::model::testnet_tx_url(&network, &tx_hash);
+pub(crate) fn ExplorerIdentifier(
+    network: String,
+    value: String,
+    target: ExplorerTarget,
+    display: Option<HashDisplay>,
+) -> Element {
+    let url = match target {
+        ExplorerTarget::Transaction => crate::model::testnet_tx_url(&network, &value),
+        ExplorerTarget::Contract => crate::model::testnet_contract_url(&network, &value),
+    };
+    let link_label = match target {
+        ExplorerTarget::Transaction => "Open transaction in Stellar Expert",
+        ExplorerTarget::Contract => "Open contract in Stellar Expert",
+    };
     rsx! {
-        HashCode { hex_value: tx_hash }
-        if let Some(url) = url {
-            " "
-            a { href: "{url}", target: "_blank", rel: "noopener noreferrer", "Open in Stellar Expert" }
+        div { class: "tx-inline",
+            HashCode { hex_value: value, display }
+            if let Some(url) = url {
+                a {
+                    class: "inline-ext-link",
+                    href: "{url}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    title: "{link_label}",
+                    "aria-label": "{link_label}",
+                    UiIcon { kind: UiIconKind::ExternalLink }
+                }
+            }
         }
     }
 }
@@ -144,7 +213,7 @@ pub(crate) fn hex_bytes_preview(bytes: &[u8]) -> String {
     }
 }
 
-/// Renders an inline boundary or warning banner.
+/// Renders an inline boundary or warning banner with semantic icon.
 #[component]
 pub(crate) fn NoticeBanner(tone: StatusTone, title: String, body: String) -> Element {
     let cls = tone.css_class();
@@ -153,10 +222,22 @@ pub(crate) fn NoticeBanner(tone: StatusTone, title: String, body: String) -> Ele
     } else {
         "note"
     };
+    let icon = match tone {
+        StatusTone::Success => UiIconKind::ShieldCheck,
+        StatusTone::Warn | StatusTone::Danger => UiIconKind::AlertTriangle,
+        StatusTone::Accent | StatusTone::Neutral => UiIconKind::Info,
+    };
     rsx! {
         div { class: "notice {cls}", role: "{role_attr}",
-            strong { class: "notice-title", "{title}" }
-            p { class: "notice-body", "{body}" }
+            div { class: "notice-row",
+                span { class: "notice-icon", "aria-hidden": "true",
+                    UiIcon { kind: icon }
+                }
+                div { class: "notice-content",
+                    strong { class: "notice-title", "{title}" }
+                    p { class: "notice-body", "{body}" }
+                }
+            }
         }
     }
 }
@@ -167,7 +248,12 @@ pub(crate) fn EmptyPanel(title: String, reason: String, command_hint: String) ->
     rsx! {
         section { class: "panel empty-panel",
             div { class: "empty-header",
-                h2 { "{title}" }
+                div { class: "panel-title-cluster",
+                    span { class: "empty-icon", "aria-hidden": "true",
+                        UiIcon { kind: UiIconKind::Layers }
+                    }
+                    h2 { "{title}" }
+                }
                 StatusBadge { status: StudioStatus::Unavailable }
             }
             p { "{reason}" }

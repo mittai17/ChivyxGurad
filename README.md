@@ -1,6 +1,52 @@
 # ChivyxGurad
 
-ChivyxGurad authorizes and verifies Soroban contract upgrades. It fetches the executable currently deployed on an owned Stellar Testnet contract, compares it against a candidate WASM with a real Soroban differential suite, and builds a 340-byte `ReleaseManifestV1`. Two independent signers approve that exact manifest with Ed25519 **and** ML-DSA-65. The CLI then supports installing the approved WASM, executing the guarded self-upgrade, and checking the resulting ledger state and receipt.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+  <img src="docs/brand/logo-light.svg" width="320" alt="ChivyxGurad Registration Cut logo">
+</picture>
+
+**Test the upgrade. Approve the exact bytes. Verify what landed.**
+
+ChivyxGurad is a Rust release tool for Stellar Soroban maintainers and reviewers. It compares the installed executable with an upgrade candidate and binds the exact WASM and test report to one contract, policy epoch, sequence, and expiry. The guarded counter requires both Ed25519 and ML-DSA-65 approvals over the same 340-byte manifest.
+
+[Run the local demo](#how-to-run) · [Download v0.1.0](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0) · [Inspect the Testnet upgrade](#verified-testnet-release) · [Hosted v0.1.0 checks](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691)
+
+![Native Dioxus Studio Command Center showing offline signature outcomes, recorded receipt and a pending live check](docs/images/studio-command-center.png)
+
+*Native Studio development capture, cropped to remove the local path. An imported receipt is not fresh ledger verification.*
+
+## Why this exists
+
+A contract can keep its address and stored state while its code changes. A passing test run alone does not tell reviewers whether the artifact that passed is the artifact that landed. ChivyxGurad connects the test report, the exact artifact, a contract-enforced approval, and the resulting receipt.
+
+Stellar Protocol 30 matters because Soroban can verify ML-DSA-65 natively alongside Ed25519. The demo requires both signatures at upgrade time. These are separate release keys, not a claim that the demo had two independent operators. The outer Stellar transaction still uses standard account authorization.
+
+## Verified Testnet release
+
+| Evidence | Observed result |
+| --- | --- |
+| [Guarded counter](https://stellar.expert/explorer/testnet/contract/CAYFFCT5QEI45UGEQLXPITCI232GSC3HPQFV7V57LM4JXSAINQ6B4NB3) | Stellar Testnet, Protocol 30 |
+| [V1 → corrected V2 transaction](https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12) | Succeeded at ledger `6405595`; counter stayed `2` |
+| [Completed packet and replay](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) | Separate import and live verification passed all seven checks using only public information |
+
+Classical-only approval and replay were rejected in simulation. A modified candidate byte was rejected offline. None of those negative cases was broadcast. See the [run log](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay) for the difference between captured evidence and a new live check.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  A["Current and candidate WASMs"] --> B["Rust runner: comparison and report"]
+  B --> C["Canonical release manifest"]
+  D["Ed25519 approval"] --> E["Soroban: require both signatures"]
+  F["ML-DSA-65 approval"] --> E
+  C --> E
+  E --> G["Executable update and receipt"]
+  C --> H["Independent CLI verifier"]
+  G --> H
+  H --> I["Verification result"]
+```
+
+The [architecture guide](docs/architecture.md) maps the workspace crates. [Studio](#studio) and the [terminal dashboard](#shell-completions-and-read-only-terminal-dashboard) are read-only interfaces to supplied evidence.
 
 This is an unaudited experimental prototype for Stellar Testnet only. Review [security boundaries](SECURITY.md), [limitations](docs/limitations.md) and the [threat model](docs/threat-model.md) before using it. Live operations require an **owned, initialized contract**, a Stellar CLI identity, and interactive approval. Never supply a secret key or seed phrase as a command-line argument.
 
@@ -133,6 +179,29 @@ To reconcile a submitted transaction independently, pass the transaction hash wi
 
 Live verification does not submit transactions: it polls the transaction, checks the receipt, policy, matching release event, expiry ledger and active executable, and requires `is_verified: true`. It never treats an acknowledgment or pending RPC status as final. If the original command stopped after submission without writing a receipt, reconcile the journaled hash with `--receipt-out release-packet/receipt.json` to write a new local receipt after those checks pass. This does not overwrite an existing file. Offline verification with only `--packet` checks signatures, digests, report, policy binding and local journal state but cannot confirm current ledger height or active executable.
 
+### Review the published Testnet release without keys
+
+Download the [v0.1.0 evidence ZIP](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) and [SHA256SUMS](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/SHA256SUMS). In the download directory, check and unpack the archive:
+
+```sh
+sha256sum --ignore-missing --check SHA256SUMS
+unzip ChivyxGurad-v0.1.0-Testnet-evidence.zip -d full-orbit-evidence
+```
+
+From the source repository root, set `evidence` to the extracted path and import into a new directory:
+
+```sh
+evidence=/path/to/full-orbit-evidence/ChivyxGurad-testnet-evidence-z70ruowd
+cargo build --locked -p chivyxgurad-cli --features dashboard
+cli=target/debug/chivyxgurad
+"$cli" release import --file "$evidence/release-packet.json" --out review-packet
+"$cli" --json verify --packet review-packet
+```
+
+Offline verification of this packet reports `Executed`, `is_verified: false`, and exit `5`: the receipt is stored, but current ledger state was not checked. To inspect those same bytes, run `cargo run --locked -p chivyxgurad-studio -- review-packet` or `"$cli" dashboard --packet review-packet`.
+
+For an optional live read-only replay, use the public source address and transaction in [the Testnet record](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay). No signer key is required. RPC limits, a Testnet reset, or a newer upgrade may prevent a live match; `live-replay.json` in the bundle is an archived result, not a substitute for a current check.
+
 ## Shell completions and read-only terminal dashboard
 
 Shell completion is built by default. Print a script for `bash`, `zsh`, `fish`, `elvish`, or `powershell` to stdout; `--json` is rejected with exit `2`:
@@ -160,7 +229,7 @@ cargo run --locked -p chivyxgurad-studio -- release-packet
 cargo run --locked -p chivyxgurad-studio -- report.json
 ```
 
-It displays scenario results, manifest bindings, 7-check offline verification, resource metering, and imported event-index pages without invented security scores or fabricated verified badges. Standalone imported receipts are shown as `Imported receipt — unverified`, imported ledger events as `Indexed event`, and unmatched standalone evidence remains visible without being counted in the active release summary. A completed native AT-SPI/Xvfb QA run recorded 44 checks with 0 failures across all nine screens, malformed/incomplete inputs, filters, palette navigation, keyboard focus, standalone receipt/event separation, and 1024×768, 900×700, and 720×640 views; this is local UI evidence only, not live RPC verification.
+It displays scenario results, manifest bindings, 7-check offline verification, resource metering, and imported event-index pages without invented security scores or fabricated verified badges. Standalone imported receipts are shown as `Imported receipt — unverified`, imported ledger events as `Indexed event`, and unmatched standalone evidence remains visible without being counted in the active release summary. A final native AT-SPI/Xvfb QA run recorded 134 checks with 0 failures across all nine screens at 1500×960, 1024×768, 900×700, 720×640, and 640×600, including six packet states, 65 ms path entry, a missing-path error, findings filters, palette navigation and focus restoration, and palette bounds after scrolling; this is local UI evidence only, not live RPC verification.
 
 `Aerospace Intelligence` is not a functional Studio screen. The Section 25 work remains research-only and is documented in [space architecture](docs/space-architecture.md) and the [submission roadmap](docs/submission/roadmap.md).
 
@@ -200,7 +269,7 @@ Reviewer thresholds, key rotation and freeze/unfreeze are available as contract 
 
 - **Stellar Testnet (Protocol 30, rechecked 2026-12-23):** Public RPC corroborated the V1 → corrected V2 → corrected V3 upgrades, counter state, standalone reviewer approval, indexed events, and on-chain failures for expiry and replay. [The Testnet record](docs/testnet.md) separates ledger evidence from the original CLI packet verification and simulation-only checks.
 - **Fresh Testnet run:** The [V1 → corrected V2 upgrade](https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12) preserved counter `2`. A separate import of the [completed release packet](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay) verified the transaction, receipt and active executable. Classical-only approval and replay were rejected in simulations, not broadcast. This run does not replace missing packets for the historical upgrades.
-- **Local verification (2026-12-23):** The latest locked workspace run passed 112 tests, including aerospace research, with no failures or ignored tests. All-features Clippy and warning-free rustdoc passed. The earlier full checks also covered default Clippy, the protocol `no_std` target and contract WASM builds. Separate QA recorded 44 native Studio checks and 34 terminal-dashboard checks with no failures. The dependency gate accepts two documented residual vulnerabilities; the raw audit is not clean. Hosted Actions and exact-commit clean-checkout verification remain open. See the [verification handoff](docs/submission/phase-1-verification.md).
+- **Public release verification:** [Hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691) and the exact-tag demo passed at v0.1.0. The raw dependency audit remains non-clean. The Studio redesign is an unpublished follow-up; see the [candidate notes](docs/submission/studio-candidate-notes.md) and [hybrid architecture](docs/submission/hybrid-architecture.md).
 - **ChivyxGurad Space (Section 25):** Scaffolded research-only aerospace architecture in [space architecture](docs/space-architecture.md) (not operational or flight-certified).
 
 See the [P0 handoff](docs/p0-handoff.md), [P1 handoff](docs/p1-handoff.md), [P2 handoff](docs/p2-handoff.md), [Testnet record](docs/testnet.md), [limitations](docs/limitations.md), [architecture](docs/architecture.md), [interfaces](docs/interfaces.md), [wire format](docs/protocol.md), [submission docs](docs/submission/submission-checklist.md), and [third-party notices](THIRD_PARTY_NOTICES.md).

@@ -752,3 +752,286 @@ fn export_html_is_deterministic_and_excludes_private_paths_and_freeform_details(
         "public HTML export must render verdict and digest summary"
     );
 }
+
+fn build_command_center_fixture() -> (EvidenceInputs, LoadedWorkspace) {
+    let policy = golden_policy();
+    let manifest = ManifestView::from_manifest(
+        &ReleaseManifestV1::decode_bytes(golden_manifest_bytes()).expect("decode golden"),
+    );
+    let scenarios = (0..9)
+        .map(|idx| ScenarioResult {
+            id: format!("scenario_{idx}"),
+            description: "deterministic behavioral check".to_owned(),
+            expected: "Ok".to_owned(),
+            actual_baseline: "Ok".to_owned(),
+            actual_candidate: "Ok".to_owned(),
+            status: ScenarioStatus::Pass,
+            detail: None,
+        })
+        .collect();
+    let mut diff = sample_diff_report(
+        policy.current_wasm_hash,
+        manifest.new_wasm_hash,
+        EvidenceVerdict::Passed,
+    );
+    diff.scenarios = scenarios;
+
+    let receipt = ReceiptRecord {
+        schema_version: METADATA_SCHEMA_VERSION,
+        network: "testnet".to_owned(),
+        network_id: TESTNET_ID,
+        tx_hash: "4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12".to_owned(),
+        ledger: 6_405_595,
+        status: ReleaseStatus::Executed,
+        manifest_digest: [0x11; 32],
+        new_wasm_hash: manifest.new_wasm_hash,
+        report_hash: manifest.report_hash,
+        release_seq: manifest.release_seq,
+        policy_epoch: manifest.policy_epoch,
+        target_version: manifest.target_version,
+        observed_wasm_hash: Some(manifest.new_wasm_hash),
+    };
+
+    let report = VerificationReport {
+        manifest_decode: CheckResult::pass("manifest_decode", "decoded"),
+        wasm_digest: CheckResult::pass("wasm_digest", "matched"),
+        report_digest: CheckResult::pass("report_digest", "matched"),
+        classical_signature: CheckResult::pass("classical_signature", "ed25519 ok"),
+        pq_signature: CheckResult::pass("pq_signature", "mldsa65 ok"),
+        policy_binding: CheckResult::pass("policy_binding", "bound"),
+        ledger_receipt: CheckResult::not_checked("ledger_receipt", "offline"),
+        overall_status: ReleaseStatus::Executed,
+        manifest: Some(manifest),
+        is_verified: false,
+    };
+
+    let mut packet = ReleasePacket::from_manifest(
+        ReleaseManifestV1::decode_bytes(golden_manifest_bytes()).expect("decode golden"),
+    );
+    packet.report = Some(diff);
+    packet.policy_public = Some(policy);
+    packet.receipt = Some(receipt);
+
+    let inputs = EvidenceInputs {
+        primary: "/home/operator/evidence/demo-v2-packet".to_owned(),
+        ..EvidenceInputs::default()
+    };
+    let ws = LoadedWorkspace {
+        inputs: inputs.clone(),
+        packet_dir: Some(inputs.primary.clone()),
+        packet: Some(packet),
+        verification: Some(report),
+        ..LoadedWorkspace::default()
+    };
+    (inputs, ws)
+}
+
+#[test]
+fn command_center_renders_hybrid_authorization_and_offline_receipt_honestly() {
+    let (inputs, ws) = build_command_center_fixture();
+    let html = render_screen(Screen::Overview, inputs, Some(ws));
+
+    assert!(
+        html.contains("Command Center"),
+        "missing Command Center title"
+    );
+    assert!(
+        html.contains("Local evidence only · Live ledger reconciliation required"),
+        "missing slim amber offline notice"
+    );
+    assert!(
+        html.contains("Tested (9/9)"),
+        "missing Tested (9/9) pipeline step"
+    );
+    assert!(
+        html.contains("Hybrid authorization"),
+        "missing Hybrid authorization hero"
+    );
+    assert!(
+        html.contains("AND policy") && html.contains("Policy binding"),
+        "missing policy indicators"
+    );
+    assert!(
+        html.contains("Ed25519") && html.contains("ML-DSA-65"),
+        "missing algorithm captions"
+    );
+    assert!(html.contains("6405595"), "missing recorded ledger 6405595");
+    assert!(
+        html.contains("Receipt recorded"),
+        "missing Receipt recorded badge"
+    );
+    assert!(
+        html.contains("Live status — Not checked"),
+        "missing offline live-status badge"
+    );
+    assert!(
+        html.contains("Canonical manifest")
+            && html.contains("Differential report")
+            && html.contains("Signatures")
+            && html.contains("Recorded receipt"),
+        "missing evidence artifact rows"
+    );
+    assert!(
+        !html.contains("Live status — Verified") && !html.contains("is_verified = true"),
+        "offline Command Center must never claim live verification"
+    );
+}
+
+#[test]
+fn stored_policy_snapshot_labels_do_not_claim_live_chain_state() {
+    let (inputs, workspace) = build_command_center_fixture();
+    for (screen, expected) in [
+        (
+            Screen::Overview,
+            &["Snapshot freeze state", "Not frozen in snapshot"][..],
+        ),
+        (
+            Screen::Explorer,
+            &[
+                "Policy snapshot version",
+                "Not frozen in snapshot",
+                "Policy snapshot executable",
+            ][..],
+        ),
+        (
+            Screen::Policy,
+            &[
+                "Snapshot version",
+                "Snapshot WASM hash",
+                "Snapshot freeze state",
+                "Not frozen in snapshot",
+            ][..],
+        ),
+    ] {
+        let html = render_screen(screen, inputs.clone(), Some(workspace.clone()));
+        for label in expected {
+            assert!(html.contains(label), "{screen:?} missing label {label:?}");
+        }
+        assert!(
+            !html.contains("Active"),
+            "{screen:?} must not call a stored snapshot active"
+        );
+        assert!(
+            !html.contains("Current WASM hash"),
+            "{screen:?} must not call a stored snapshot current"
+        );
+    }
+}
+
+#[test]
+fn command_center_labels_signature_outcomes_without_implying_live_success() {
+    let (inputs, workspace) = build_command_center_fixture();
+    let signed = render_screen(Screen::Overview, inputs.clone(), Some(workspace.clone()));
+    assert!(signed.contains("state-authorized"));
+    assert!(signed.contains("Ed25519 · Passed") && signed.contains("ML-DSA-65 · Passed"));
+    assert!(signed.contains("Passed offline") && signed.contains("Recorded hash"));
+
+    for (check, state, label) in [
+        (
+            CheckResult::fail("pq_signature", "invalid"),
+            "state-rejected",
+            "Failed",
+        ),
+        (
+            CheckResult::not_checked("pq_signature", "missing"),
+            "state-pending",
+            "Not checked",
+        ),
+    ] {
+        let mut workspace = workspace.clone();
+        workspace
+            .verification
+            .as_mut()
+            .expect("fixture report")
+            .pq_signature = check;
+        workspace.submission_journal = Some(SubmissionJournal::Pending {
+            tx_hash: "a".repeat(64),
+        });
+        let html = render_screen(Screen::Overview, inputs.clone(), Some(workspace));
+        assert!(html.contains(state) && !html.contains("state-authorized"));
+        assert!(html.contains(&format!("ML-DSA-65 · {label}")));
+        assert!(html.contains("Broadcast hash recorded; finality unconfirmed"));
+        assert!(!html.contains("Live status — Verified"));
+    }
+}
+
+#[test]
+fn phase2_screens_render_consistent_visuals_and_valid_explorer_links() {
+    let (inputs, mut ws) = build_command_center_fixture();
+    ws.interface_report = Some(sample_interface_report(
+        ws.active_policy().expect("policy").current_wasm_hash,
+        ws.manifest().expect("manifest").new_wasm_hash,
+        InterfaceCompatibility::Compatible,
+    ));
+    ws.resource_report =
+        Some(MldsaResourceReport::from_json_bytes(sample_resources_json()).expect("resources"));
+    ws.event_pages
+        .push(EventPageData::from_json_bytes(sample_event_page_json()).expect("events"));
+
+    for screen in Screen::ALL {
+        let html = render_screen(screen, inputs.clone(), Some(ws.clone()));
+        // Never nest interactive copy buttons inside <a> explorer links.
+        assert!(
+            !html.contains("<a ")
+                || !html.contains("copy-hash\"/><") && !html.contains("</a></button>"),
+            "screen {screen:?} rendered malformed nested button/link markup"
+        );
+        // Check that no <a> element wraps a copy-hash button.
+        let mut rest = html.as_str();
+        while let Some(a_start) = rest.find("<a ") {
+            let after_a = &rest[a_start..];
+            if let Some(a_end) = after_a.find("</a>") {
+                let anchor_slice = &after_a[..a_end];
+                assert!(
+                    !anchor_slice.contains("<button"),
+                    "screen {screen:?} nested <button> inside <a>: {anchor_slice}"
+                );
+                rest = &after_a[a_end + 4..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    let explorer_html = render_screen(Screen::Explorer, inputs.clone(), Some(ws.clone()));
+    assert!(
+        explorer_html.contains("Executable WASM commitment chain")
+            && explorer_html.contains("Matches"),
+        "Explorer should render WASM commitment chain and match badge"
+    );
+
+    let comparison_html = render_screen(Screen::Comparison, inputs.clone(), Some(ws.clone()));
+    assert!(
+        comparison_html.contains("Scenario outcome distribution")
+            && comparison_html.contains("+128 B"),
+        "Comparison should render scenario distribution bar and byte delta"
+    );
+
+    let quantum_html = render_screen(Screen::Quantum, inputs.clone(), Some(ws.clone()));
+    assert!(
+        quantum_html.contains("Active V1 gate")
+            && quantum_html.contains("Hybrid AND-gate assembly")
+            && quantum_html.contains("2553272"),
+        "Quantum should render host metering bars and hybrid assembly"
+    );
+
+    let policy_html = render_screen(Screen::Policy, inputs.clone(), Some(ws.clone()));
+    assert!(
+        policy_html.contains("Classical Ed25519") && policy_html.contains("Post-quantum ML-DSA-65"),
+        "Policy should render split classical and post-quantum key cards"
+    );
+
+    let verification_html = render_screen(Screen::Verification, inputs.clone(), Some(ws.clone()));
+    assert!(
+        verification_html.contains("Recomputed digest commitments")
+            && verification_html.contains("Seven-check verification ledger"),
+        "Verification should render 7-check ledger and digest comparison rows"
+    );
+
+    let history_html = render_screen(Screen::History, inputs, Some(ws));
+    assert!(
+        history_html.contains("Matches approved")
+            && history_html.contains("https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12"),
+        "History should render receipt WASM match and explorer link"
+    );
+}

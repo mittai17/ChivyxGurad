@@ -8,6 +8,7 @@ mod json_mini;
 mod loader;
 mod model;
 mod screens;
+mod trust_viz;
 
 use std::ffi::OsStr;
 use std::io::Write;

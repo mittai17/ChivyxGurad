@@ -4,7 +4,7 @@ use chivyxgurad_evidence::{InterfaceCompatibility, ScenarioStatus};
 use chivyxgurad_verifier::CheckStatus;
 use dioxus::prelude::*;
 
-use crate::components::{EmptyPanel, NoticeBanner, ScreenHeader};
+use crate::components::{CheckBadge, EmptyPanel, NoticeBanner, ScreenHeader};
 use crate::model::{LoadedWorkspace, Screen, StatusTone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,26 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
 
     let has_any = diff.is_some() || iface.is_some() || verification.is_some();
 
+    let failed_check_count = verification.map_or(0, |v| {
+        v.checks()
+            .into_iter()
+            .filter(|c| c.status == CheckStatus::Fail)
+            .count()
+    });
+    let failed_scenario_count = diff.map_or(0, |r| {
+        r.scenarios
+            .iter()
+            .filter(|s| matches!(s.status, ScenarioStatus::Fail | ScenarioStatus::Error))
+            .count()
+    });
+    let skipped_count = diff.map_or(0, |r| r.skipped_checks.len());
+    let iface_breaking_count = iface.map_or(0, |ir| {
+        ir.removed_exports.len()
+            + ir.changed_exports.len()
+            + ir.removed_spec_functions.len()
+            + ir.changed_spec_functions.len()
+    });
+
     rsx! {
         ScreenHeader { screen: Screen::Findings, status }
 
@@ -42,6 +62,59 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                 command_hint: "chivyxgurad compare --from <V1.wasm> --to <V2.wasm> --out report.json".to_owned(),
             }
         } else {
+            div { class: "metric-strip",
+                div { class: "metric-tile",
+                    span { class: "metric-label", "Verification failures" }
+                    div { class: "metric-value-row",
+                        span { class: "metric-value", "{failed_check_count}" }
+                        if failed_check_count > 0 {
+                            span { class: "badge badge-sm tone-danger", "Blocked" }
+                        } else if verification.is_some() {
+                            span { class: "badge badge-sm tone-success", "Clean" }
+                        }
+                    }
+                    span { class: "metric-sub", "Offline manifest, digest & signature checks" }
+                }
+                div { class: "metric-tile",
+                    span { class: "metric-label", "Scenario regressions" }
+                    div { class: "metric-value-row",
+                        span { class: "metric-value", "{failed_scenario_count}" }
+                        if failed_scenario_count > 0 {
+                            span { class: "badge badge-sm tone-danger", "Fail / Error" }
+                        } else if diff.is_some() {
+                            span { class: "badge badge-sm tone-success", "0 failed" }
+                        }
+                    }
+                    span { class: "metric-sub", "Behavioral baseline vs candidate mismatches" }
+                }
+                div { class: "metric-tile",
+                    span { class: "metric-label", "Interface deltas" }
+                    div { class: "metric-value-row",
+                        span { class: "metric-value", "{iface_breaking_count}" }
+                        if let Some(ir) = iface {
+                            span {
+                                class: if ir.compatibility == InterfaceCompatibility::Compatible {
+                                    "badge badge-sm tone-success"
+                                } else if ir.compatibility == InterfaceCompatibility::Incompatible {
+                                    "badge badge-sm tone-danger"
+                                } else {
+                                    "badge badge-sm tone-warn"
+                                },
+                                "{ir.compatibility:?}"
+                            }
+                        }
+                    }
+                    span { class: "metric-sub", "Removed or changed exports / spec functions" }
+                }
+                div { class: "metric-tile",
+                    span { class: "metric-label", "Skipped checks" }
+                    div { class: "metric-value-row",
+                        span { class: "metric-value", "{skipped_count}" }
+                    }
+                    span { class: "metric-sub", "Explicitly bypassed or not applicable checks" }
+                }
+            }
+
             if let Some(ver) = verification {
                 {
                     let failed_checks: Vec<_> = ver
@@ -54,11 +127,17 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                     } else {
                         rsx! {
                             section { class: "panel panel-danger",
-                                h2 { "Packet integrity & verification failures ({failed_checks.len()})" }
+                                div { class: "panel-header",
+                                    h2 { "Packet integrity & verification failures ({failed_checks.len()})" }
+                                    span { class: "badge badge-sm tone-danger", "Fail closed" }
+                                }
                                 for check in failed_checks {
                                     div { class: "finding-item",
-                                        strong { class: "finding-title", "{check.name}" }
-                                        p { "{check.detail}" }
+                                        div { class: "finding-head",
+                                            CheckBadge { status: check.status }
+                                            strong { "{check.name.replace('_', \" \")}" }
+                                        }
+                                        p { class: "finding-detail-note", "{check.detail}" }
                                     }
                                 }
                             }
@@ -71,31 +150,41 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                 && ir.compatibility != InterfaceCompatibility::Compatible
             {
                 section { class: "panel",
-                    h2 { "Static WASM interface findings · {ir.compatibility:?}" }
+                    div { class: "panel-header",
+                        h2 { "Static WASM interface findings · {ir.compatibility:?}" }
+                        span {
+                            class: if ir.compatibility == InterfaceCompatibility::Incompatible {
+                                "badge badge-sm tone-danger"
+                            } else {
+                                "badge badge-sm tone-warn"
+                            },
+                            "{ir.compatibility:?}"
+                        }
+                    }
                     ul { class: "symbol-list",
                         for name in &ir.removed_exports {
-                            li { strong { "Removed export: " } code { "{name}" } }
+                            li { span { class: "badge badge-sm tone-danger", "Breaking" } " " strong { "Removed export: " } code { "{name}" } }
                         }
                         for name in &ir.changed_exports {
-                            li { strong { "Changed export kind: " } code { "{name}" } }
+                            li { span { class: "badge badge-sm tone-warn", "Changed" } " " strong { "Changed export kind: " } code { "{name}" } }
                         }
                         for name in &ir.removed_spec_functions {
-                            li { strong { "Removed spec function: " } code { "{name}" } }
+                            li { span { class: "badge badge-sm tone-danger", "Breaking" } " " strong { "Removed spec function: " } code { "{name}" } }
                         }
                         for name in &ir.changed_spec_functions {
-                            li { strong { "Changed spec signature: " } code { "{name}" } }
+                            li { span { class: "badge badge-sm tone-warn", "Changed" } " " strong { "Changed spec signature: " } code { "{name}" } }
                         }
                         for name in &ir.unverified_spec_types {
-                            li { strong { "Unverified spec type/event: " } code { "{name}" } }
+                            li { span { class: "badge badge-sm tone-neutral", "Review" } " " strong { "Unverified spec type/event: " } code { "{name}" } }
                         }
                         for imp in &ir.added_imports {
-                            li { strong { "Added import: " } code { "{imp.module}::{imp.name}" } }
+                            li { span { class: "badge badge-sm tone-accent", "Import" } " " strong { "Added import: " } code { "{imp.module}::{imp.name}" } }
                         }
                         for chg in &ir.changed_import_types {
-                            li { strong { "Changed import type: " } code { "{chg.import.module}::{chg.import.name}" } }
+                            li { span { class: "badge badge-sm tone-warn", "Changed" } " " strong { "Changed import type: " } code { "{chg.import.module}::{chg.import.name}" } }
                         }
                         for imp in &ir.unverified_import_types {
-                            li { strong { "Unverified import type: " } code { "{imp.module}::{imp.name}" } }
+                            li { span { class: "badge badge-sm tone-neutral", "Review" } " " strong { "Unverified import type: " } code { "{imp.module}::{imp.name}" } }
                         }
                     }
                 }
@@ -125,21 +214,33 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                     rsx! {
                         if !failed_rows.is_empty() {
                             section { class: "panel panel-danger",
-                                h2 { "Detected regressions & errors ({failed_rows.len()})" }
+                                div { class: "panel-header",
+                                    h2 { "Detected regressions & errors ({failed_rows.len()})" }
+                                    span { class: "badge badge-sm tone-danger", "Differential failure" }
+                                }
                                 for row in failed_rows {
                                     div { class: "finding-item",
                                         div { class: "finding-head",
                                             span { class: "badge badge-sm tone-danger", "{row.status:?}" }
-                                            strong { "{row.id}" }
+                                            code { "{row.id}" }
                                             span { class: "muted", "{row.description}" }
                                         }
-                                        dl { class: "kv-grid compact",
-                                            dt { "Expected" } dd { code { "{row.expected}" } }
-                                            dt { "Baseline" } dd { code { "{row.actual_baseline}" } }
-                                            dt { "Candidate" } dd { code { "{row.actual_candidate}" } }
-                                            if let Some(detail) = &row.detail {
-                                                dt { "Detail" } dd { "{detail}" }
+                                        div { class: "diff-triple",
+                                            div { class: "diff-cell",
+                                                span { class: "diff-cell-label", "Expected" }
+                                                code { "{row.expected}" }
                                             }
+                                            div { class: "diff-cell",
+                                                span { class: "diff-cell-label", "Baseline" }
+                                                code { "{row.actual_baseline}" }
+                                            }
+                                            div { class: "diff-cell",
+                                                span { class: "diff-cell-label", "Candidate" }
+                                                code { "{row.actual_candidate}" }
+                                            }
+                                        }
+                                        if let Some(detail) = &row.detail {
+                                            p { class: "finding-detail-note", "{detail}" }
                                         }
                                     }
                                 }
@@ -148,7 +249,10 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
 
                         if !report.skipped_checks.is_empty() {
                             section { class: "panel",
-                                h2 { "Skipped checks ({report.skipped_checks.len()})" }
+                                div { class: "panel-header",
+                                    h2 { "Skipped checks ({report.skipped_checks.len()})" }
+                                    span { class: "badge badge-sm tone-warn", "Incomplete coverage" }
+                                }
                                 ul { class: "symbol-list",
                                     for item in &report.skipped_checks {
                                         li { "{item}" }
@@ -159,7 +263,10 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
 
                         section { class: "panel",
                             div { class: "panel-header",
-                                h2 { "Scenario execution matrix ({filtered_rows.len()}/{report.scenarios.len()})" }
+                                div { class: "panel-title-cluster",
+                                    h2 { "Scenario execution matrix ({filtered_rows.len()}/{report.scenarios.len()})" }
+                                    span { class: "panel-meta", "{report.baseline_label} vs {report.candidate_label}" }
+                                }
                                 div { class: "filter-group", role: "group", "aria-label": "Filter scenarios by outcome",
                                     for (mode, label) in [
                                         (ScenarioFilter::All, "All"),
@@ -196,13 +303,22 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                                                     code { class: "scenario-id", "{row.id}" }
                                                     span { "{row.description}" }
                                                 }
-                                                dl { class: "kv-grid compact",
-                                                    dt { "Expected" } dd { code { "{row.expected}" } }
-                                                    dt { "Baseline" } dd { code { "{row.actual_baseline}" } }
-                                                    dt { "Candidate" } dd { code { "{row.actual_candidate}" } }
-                                                    if let Some(detail) = &row.detail {
-                                                        dt { "Diagnostic" } dd { "{detail}" }
+                                                div { class: "diff-triple",
+                                                    div { class: "diff-cell",
+                                                        span { class: "diff-cell-label", "Expected" }
+                                                        code { "{row.expected}" }
                                                     }
+                                                    div { class: "diff-cell",
+                                                        span { class: "diff-cell-label", "Baseline" }
+                                                        code { "{row.actual_baseline}" }
+                                                    }
+                                                    div { class: "diff-cell",
+                                                        span { class: "diff-cell-label", "Candidate" }
+                                                        code { "{row.actual_candidate}" }
+                                                    }
+                                                }
+                                                if let Some(detail) = &row.detail {
+                                                    p { class: "finding-detail-note", "{detail}" }
                                                 }
                                             }
                                         }

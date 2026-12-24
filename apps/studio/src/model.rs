@@ -54,14 +54,14 @@ impl Screen {
     pub(crate) const fn nav_label(self) -> &'static str {
         match self {
             Self::Overview => "Command Center",
-            Self::Explorer => "Smart Contract Explorer",
+            Self::Explorer => "Contract Explorer",
             Self::Comparison => "Contract Intelligence",
             Self::Findings => "Regression Findings",
             Self::Quantum => "Quantum Security",
-            Self::Release => "Release Management",
+            Self::Release => "Releases",
             Self::Policy => "Policy & Authorization",
             Self::Verification => "Evidence Explorer",
-            Self::History => "Transaction Explorer",
+            Self::History => "Transactions",
         }
     }
 
@@ -834,13 +834,19 @@ pub(crate) fn network_name_from_id(network_id: &[u8; 32]) -> &'static str {
     }
 }
 
-/// Formats a 32-byte digest into a short prefix + full hex string.
+/// Formats a 32-byte digest into a short prefix + suffix string.
 pub(crate) fn short_hex(bytes: &[u8]) -> String {
     let encoded = hex::encode(bytes);
-    if encoded.len() > 16 {
-        format!("{}…{}", &encoded[..8], &encoded[encoded.len() - 8..])
+    short_identifier(&encoded)
+}
+
+/// Shortens long public contract IDs or hex digests while preserving leading and trailing characters.
+pub(crate) fn short_identifier(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() > 20 {
+        format!("{}…{}", &trimmed[..8], &trimmed[trimmed.len() - 8..])
     } else {
-        encoded
+        trimmed.to_owned()
     }
 }
 
