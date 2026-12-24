@@ -44,7 +44,7 @@ pub(crate) fn ReleaseScreen(workspace: LoadedWorkspace) -> Element {
             EmptyPanel {
                 title: "No ReleaseManifestV1 loaded".to_owned(),
                 reason: "Load a release packet directory containing a valid 340-byte manifest.bin to inspect release sequence, expiry ledger, and committed artifact digests.".to_owned(),
-                command_hint: "chivyxgurad-cli --network testnet --target <C...> --source <ALIAS> release prepare --candidate <WASM> --expiry-ledger <N> --out <PACKET_DIR>".to_owned(),
+                command_hint: "chivyxgurad --network testnet --target <C...> --source <ALIAS> release prepare --candidate <WASM> --expiry-ledger <N> --out <PACKET_DIR>".to_owned(),
             }
         } else if let Some(m) = manifest_view {
             section { class: "panel",

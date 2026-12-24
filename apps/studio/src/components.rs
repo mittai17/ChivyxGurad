@@ -55,23 +55,82 @@ pub(crate) fn ReadinessBadge(level: ReadinessLevel) -> Element {
     }
 }
 
-/// Renders a full copyable digest/hash value alongside a readable prefix summary.
+/// Renders a copy control alongside a full, selectable public identifier.
 #[component]
 pub(crate) fn HashCode(hex_value: String) -> Element {
-    let trimmed = hex_value.trim();
-    let preview = if trimmed.len() > 20 {
-        format!(
-            "{}…{}",
-            &trimmed[..10],
-            &trimmed[trimmed.len().saturating_sub(10)..]
-        )
-    } else {
-        trimmed.to_owned()
-    };
+    let value = hex_value.trim().to_owned();
+    let mut feedback = use_signal(|| None::<&'static str>);
     rsx! {
         span { class: "hash-cell",
-            code { class: "hash-full", title: "{trimmed}", "{trimmed}" }
-            span { class: "hash-preview", "aria-hidden": "true", "({preview})" }
+            code { class: "hash-full", tabindex: "0", title: "{value}", "{value}" }
+            button {
+                class: "copy-hash",
+                r#type: "button",
+                "aria-label": "Copy public identifier",
+                onclick: {
+                    move |_| {
+                        let value = value.clone();
+                        async move {
+                            let copy = document::eval(r#"
+                                const value = await dioxus.recv();
+                                try {
+                                    await navigator.clipboard.writeText(value);
+                                    return true;
+                                } catch {
+                                    const active = document.activeElement;
+                                    const field = document.createElement("textarea");
+                                    field.value = value;
+                                    field.readOnly = true;
+                                    field.style.position = "fixed";
+                                    field.style.opacity = "0";
+                                    document.body.appendChild(field);
+                                    try {
+                                        field.select();
+                                        return document.execCommand("copy");
+                                    } finally {
+                                        field.remove();
+                                        active?.focus();
+                                    }
+                                }
+                            "#);
+                            let copied = copy.send(&value).is_ok()
+                                && copy.join::<bool>().await.is_ok_and(|ok| ok);
+                            feedback.set(Some(if copied {
+                                "Copied"
+                            } else {
+                                "Clipboard unavailable. Select the full value and copy it manually."
+                            }));
+                        }
+                    }
+                },
+                "Copy"
+            }
+            span { class: "hash-feedback", "aria-live": "polite",
+                if let Some(message) = feedback() {
+                    if message != "Copied" {
+                        input {
+                            class: "path-input",
+                            readonly: true,
+                            value: "{value}",
+                            "aria-label": "Full identifier for manual copying",
+                        }
+                    }
+                    "{message}"
+                }
+            }
+        }
+    }
+}
+
+/// Shows a public transaction ID and an explicit explorer link for a scoped Testnet record.
+#[component]
+pub(crate) fn TransactionCode(network: String, tx_hash: String) -> Element {
+    let url = crate::model::testnet_tx_url(&network, &tx_hash);
+    rsx! {
+        HashCode { hex_value: tx_hash }
+        if let Some(url) = url {
+            " "
+            a { href: "{url}", target: "_blank", rel: "noopener noreferrer", "Open in Stellar Expert" }
         }
     }
 }

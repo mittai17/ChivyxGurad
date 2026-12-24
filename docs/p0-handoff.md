@@ -2,25 +2,25 @@
 
 ## Phase / requirement
 
-Statuses describe the evidence available here. A local Soroban host run or scripted transport is not a public Testnet deployment, and no owned contract ID, CLI identity or candidate WASM was supplied for live operations.
+This handoff preserves the original local verification and the later Testnet evidence. Where the original run was local-only, see [the Testnet record and recheck](testnet.md) for current ledger evidence.
 
 | Requirement | Status | Evidence or remaining work |
 |---|---|---|
 | P0-01 CLI | Locally verified | `apps/cli/tests/release.rs`: live-scoped prepare, expiry rejection, two signatures, offline verification, journal rejection and skipped upload; hosted CI run pending |
 | P0-02 Versions | Locally verified | Three separately built fixture WASMs; measured version checks; live version/executable agreement tested with scripted transport |
-| P0-03 Differential report | Locally verified | `cargo test --locked -p chivyxgurad-runner --test differential_runner`: 4 passed; buggy V2 regression detected, corrected V2 passes seven scenarios |
+| P0-03 Differential report | Locally verified | `cargo test --locked -p chivyxgurad-runner --test differential_runner`: 8 passed; buggy V2 fails five of nine scenarios, corrected V2 passes nine |
 | P0-04 Manifest | Locally verified | `fixtures/test-vectors/`, protocol and guard tests; prepare/sign/verifier tests use real signatures |
-| P0-05 Artifact integrity | Locally verified (live pending) | Candidate digest binding, tampered packet rejection, fetched WASM hash check, build/simulate/sign/hash/journal/send upload flow tested with scripted CLI/RPC; no Testnet upload |
-| P0-06 Local signing | Locally verified | CLI integration test generates Ed25519 and ML-DSA-65 keys outside Git and signs the reviewed manifest digest |
-| P0-07 Hybrid gate | Locally verified | Guard and demo-target tests cover missing/wrong Ed25519 and ML-DSA-65 signatures with real cryptography |
-| P0-08 Replay protection | Locally verified | Guard tests cover sequence, policy epoch, expiry and unchanged state on rejection |
-| P0-09 Upgrade | Locally verified | Runner executes the WASM upgrade in the local Soroban host; live `release execute` tested only with scripted transport |
-| P0-10 Receipt | Locally verified (live pending) | Contract receipt/replay tests; CLI checks receipt, policy, release event and writes `receipt.json` only on confirmed success |
-| P0-11 Verification | Implemented (live pending) | Offline signature/digest/journal verification tested; live reconciliation parsing tested with scripted RPC, not yet against Testnet |
-| P0-12 Studio | Implemented | Dioxus check builds; empty path, report and packet handling implemented; no new visual/screenshot verification captured |
-| P0-13 README and deployment proof | Implemented (proof pending) | README documents the owned-contract workflow, upload/execute, journals and exit codes; no Testnet IDs, tx hash or video |
-| P0-14 Tests and CI | Locally verified (hosted pending) | 78 workspace tests pass (including new interface-report coverage); `.github/workflows/p0.yml` present; GitHub Actions has not run here |
-| P0-15 Disclosure | Implemented | `THIRD_PARTY_NOTICES.md`; organizer confirmation pending |
+| P0-05 Artifact integrity | Locally verified; Testnet uploads corroborated | Uploaded hashes were recomputed. Case E's unavailable hash was rejected in the original recorded simulation, not independently repeated. |
+| P0-06 Local signing | Locally verified | Ed25519 and ML-DSA-65 interoperability passes. Original A/K packet bytes were not supplied for independent replay. |
+| P0-07 Hybrid gate | Testnet upgrades corroborated | Cases A/K succeeded on-chain. Classical-only B, PQ-only C, and untrusted signer D are recorded simulation outcomes. |
+| P0-08 Replay protection | Testnet expiry and replay failures corroborated | G2 and H were on-chain `FAILED`; wrong epoch I and tampered manifest F are recorded simulation outcomes. |
+| P0-09 Upgrade | Testnet verified | `CAA7LW47...` upgraded V1 -> `corrected-v2` (Case A, ledger `6400030`) -> `corrected-v3` (Case K, ledger `6400065`) preserving persisted `counter` |
+| P0-10 Receipt | Testnet verified | On-chain `ReleaseReceipt`s and events verified on Testnet `demo-target` (`seq=1,2`) and `release-gate` (`seq=1`) |
+| P0-11 Verification | Locally verified; original live CLI results recorded | A/K originally reported `Verified`; the recheck confirmed ledger evidence but could not replay CLI verification without the original packets. |
+| P0-12 Studio | Locally verified | Nine-area read-only Studio (Command Center, Smart Contract Explorer, Contract Intelligence, Regression Findings, Quantum Security Center, Release Management, Policy & Authorization, Evidence Explorer, Transaction Explorer); 7 renderer tests, deterministic export, and native AT-SPI/Xvfb QA 44 checks / 0 failures covering local reports, standalone receipt/event labels, malformed/incomplete inputs, command palette, keyboard navigation, and responsive widths. Live RPC views and public hosting remain open; Aerospace Intelligence is roadmap-only. |
+| P0-13 README and deployment proof | Testnet verified (optional video not recorded) | Public contract IDs, transaction hashes and provenance are recorded in [testnet.md](testnet.md). |
+| P0-14 Tests and CI | Full workspace locally verified | 111 tests passed with no exclusions; native Studio QA 44 checks and CLI dashboard PTY 34 checks with no failures. See the [verification handoff](submission/phase-1-verification.md) for the dependency gate, WASM hashes and remaining clean-checkout and hosted CI gates. |
+| P0-15 Disclosure | Implemented | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) updated with dependencies, advisories, and AI disclosure; organizer confirmation pending |
 
 ## Implemented
 
@@ -47,20 +47,28 @@ The local CLI integration test builds V1 and corrected-v2 fixtures with `stellar
 
 ## Evidence path or transaction identifier
 
-No Testnet contract ID, transaction hash, public deployment, video or hosted CI result is available. Local evidence is reproducible from the commands above; the integration test creates temporary keys and packets in a private temp directory. Local fixtures and scripted transport are explicitly labeled and must not be presented as Testnet proof.
+See [testnet.md](testnet.md) for the live Protocol 30 Testnet contract IDs (`CAA7LW47...`, `CCH24WHX...`), Cases A–K transaction hashes, ledger numbers, and resource measurements. For clean-checkout verification, see [ci.md](ci.md).
 
 ## Known limitations / remaining work
 
-See [limitations](limitations.md). The built-in suite targets the guarded-counter fixture ABI. Deployment and first initialization remain manual operations. Live fee extraction, event decoding, upload/receipt/execution and finality reconciliation still need verification on an owned Testnet contract with the installed CLI. No owned target, identity or candidate WASM was provided, so no such network action was performed.
+See [limitations](limitations.md). The built-in suite targets the guarded-counter fixture ABI. Deployment and first initialization remain manual operations. The Testnet record separates the network outcomes rechecked read-only from simulation-only and original CLI results that were not repeated.
 
 ## Security decisions
 
 Live signing pins `manifest_sha256` and rechecks live policy, expiry, version and executable before adding a signature. `release upload` and `release execute` require interactive TTY confirmation of the exact target, recheck the packet and live state, and journal transaction hashes before broadcast. Testnet signing keys stay in local `0600` files outside Git; no private key is logged or stored in packets. Contract release signatures authorize the upgrade operation; outer Stellar transaction signing through the CLI identity is separate. The approved report hash binds report bytes without proving tests are exhaustive. An authorized self-upgrade can remove future guard checks.
 
+## Final Studio/CLI local QA — 2026-12-23
+
+These are local checks only; no new Testnet transaction, deployment, publication, or hosted CI run occurred.
+
+* The [full workspace verification](submission/phase-1-verification.md) supersedes the earlier core-only run. `cargo test --offline --locked -p chivyxgurad-cli` (default): **2 passed**; with `--all-features`: **5 passed** (including three dashboard/evidence tests); `cargo check --offline --locked -p chivyxgurad-cli --no-default-features`: passed; `cargo test --offline --locked -p chivyxgurad-studio`: **7 passed**.
+* Native Studio QA (`/tmp/opencode/chivyx-studio-qa2/qa.sh`, screenshot/A11y artifacts under `/tmp/opencode/chivyx-studio-qa2/run1/`): **44 checks, 0 failures**. Covered all nine screens with loaded local reports/interface/events/resources, findings filters, corrected-report reload, missing/malformed/incomplete errors, standalone receipt labelled `Imported receipt — unverified` plus unmatched `Indexed event` excluded from active release summary, command-palette search/no-match/Enter/Escape focus restoration, keyboard Tab, panel stacking in Smart Contract Explorer, and 1024×768 / 900×700 / 720×640 responsive views.
+* CLI dashboard PTY (`/tmp/opencode/chivyx-cli-pty.py`, result `/tmp/opencode/chivyx-cli-pty-result.json`): **34 checks, 0 failures**. Covered three pages, tab/back-tab, scrolling, reload, `q`/`Ctrl+C`, alternate screen and cursor restoration, `NO_COLOR`, explicit report override, packet report fallback, absent receipt honesty, and resize guard. Completion scripts for bash/zsh/fish/elvish/powershell exit 0; `status` plain/JSON exit 0; `dashboard` without TTY and `--json dashboard` exit 2; incomplete packet `verify --json` exits 5 with `Incomplete`/`is_verified:false`.
+
 ## Next smallest task
 
-Provide an owned, initialized Testnet contract ID, the matching Stellar CLI identity name and a compatible candidate WASM. First snapshot/compare the live policy and executable, then prepare and review a packet. Validate upload and execution only after explicit scope approval, recording the real transaction hashes and final ledger/receipt evidence. For hosted CI proof, run the existing workflow on a clean push. No Testnet identifier or proof should be claimed until observed.
+Retain the public A/K evidence packets and simulation transcripts so an independent reviewer can replay the packet checks. A new Testnet deployment or submission requires explicit scope approval. Hosted CI requires an authorized GitHub remote and push.
 
 ## P0 recheck — 2026-12-23
 
-The verifier library itself now requires a successful transaction with a matching target release event and manifest digest within the signed expiry. The CLI additionally checks the on-chain receipt and post-upgrade policy. A missing event, wrong target or digest, or execution after expiry cannot return `Verified`. These checks were exercised locally with scripted transaction observations; real Testnet acceptance and rejection remain open. See the current [P1 handoff](p1-handoff.md) for shared workspace check results.
+The verifier library itself requires a successful transaction with a matching target release event and manifest digest within the signed expiry. The CLI additionally checks the on-chain receipt and post-upgrade policy. A missing event, wrong target or digest, or execution after expiry cannot return `Verified`. For the distinction between scripted local tests, final network evidence, and the original CLI results, see [testnet.md](testnet.md).

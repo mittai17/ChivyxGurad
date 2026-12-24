@@ -1,5 +1,7 @@
 //! Release evidence and explicit Testnet operations.
 
+#[cfg(feature = "dashboard")]
+mod dashboard;
 mod index;
 mod inventory;
 mod ledger;
@@ -23,6 +25,18 @@ use std::{
 
 type Output = (u8, Value);
 
+#[derive(Debug, Clone, Copy)]
+enum OutputMode {
+    Human,
+    Json,
+}
+
+impl OutputMode {
+    fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -40,6 +54,15 @@ struct Cli {
 enum Command {
     /// Show the release protocol version.
     Status,
+    /// Review local evidence in an interactive terminal. Never queries the ledger.
+    #[cfg(feature = "dashboard")]
+    Dashboard(dashboard::Inputs),
+    /// Print a shell completion script to stdout.
+    #[cfg(feature = "completions")]
+    Completions {
+        /// Shell to generate completions for.
+        shell: clap_complete::Shell,
+    },
     /// List application signature support and optional offline packet readiness.
     Inventory {
         #[arg(long)]
@@ -105,6 +128,12 @@ enum Command {
         source: Option<chivyxgurad_stellar::SourceAccount>,
         #[arg(long)]
         tx: Option<String>,
+        /// Select an explicit Stellar Testnet RPC provider for live verification.
+        #[arg(long, value_enum, requires = "tx")]
+        rpc_provider: Option<ledger::RpcProvider>,
+        /// Write a new local receipt only after successful live verification.
+        #[arg(long, requires = "tx")]
+        receipt_out: Option<PathBuf>,
     },
 }
 
@@ -192,18 +221,28 @@ enum Release {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (code, value) = run(cli.command.unwrap_or(Command::Status)).unwrap_or_else(|err| {
-        let code = match err.downcast_ref::<StellarError>() {
-            Some(
-                StellarError::TransactionPending { .. } | StellarError::TransactionTimeout { .. },
-            ) => 5,
-            Some(_) => 4,
-            None => 2,
-        };
-        (code, json!({"error":format!("{err:#}")}))
-    });
+    let mode = if cli.json {
+        OutputMode::Json
+    } else {
+        OutputMode::Human
+    };
+    let (code, value) = match run(cli.command.unwrap_or(Command::Status), mode) {
+        Ok(Some(output)) => output,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(err) => {
+            let code = match err.downcast_ref::<StellarError>() {
+                Some(
+                    StellarError::TransactionPending { .. }
+                    | StellarError::TransactionTimeout { .. },
+                ) => 5,
+                Some(_) => 4,
+                None => 2,
+            };
+            (code, json!({"error":format!("{err:#}")}))
+        }
+    };
     let mut stdout = io::stdout().lock();
-    let result = if cli.json {
+    let result = if mode.is_json() {
         writeln!(stdout, "{value}")
     } else if let Some(text) = value.get("message").and_then(Value::as_str) {
         writeln!(stdout, "{text}")
@@ -221,8 +260,27 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn run(command: Command) -> Result<Output> {
+fn run(command: Command, mode: OutputMode) -> Result<Option<Output>> {
+    #[cfg(not(any(feature = "dashboard", feature = "completions")))]
+    let _ = mode;
     let value = match command {
+        #[cfg(feature = "dashboard")]
+        Command::Dashboard(inputs) => {
+            ensure!(!mode.is_json(), "dashboard does not support --json");
+            dashboard::run(&inputs)?;
+            return Ok(None);
+        }
+        #[cfg(feature = "completions")]
+        Command::Completions { shell } => {
+            use clap::CommandFactory;
+
+            ensure!(!mode.is_json(), "completions does not support --json");
+            let mut command = Cli::command();
+            let mut buffer = Vec::new();
+            clap_complete::generate(shell, &mut command, "chivyxgurad", &mut buffer);
+            io::stdout().lock().write_all(&buffer)?;
+            return Ok(None);
+        }
         Command::Status => {
             json!({"message":format!("chivyxgurad protocol v{RELEASE_MANIFEST_VERSION_V1} ({RELEASE_MANIFEST_V1_LEN} bytes)"),"version":RELEASE_MANIFEST_VERSION_V1,"bytes":RELEASE_MANIFEST_V1_LEN})
         }
@@ -246,56 +304,29 @@ fn run(command: Command) -> Result<Output> {
             json!({"policy":out,"network":"testnet","target":live.target,"current_wasm":hex::encode(policy.current_wasm_hash)})
         }
         Command::Keys(Keys::Generate { algorithm, out }) => generate(algorithm, &out)?,
-        Command::Interface { from, to, out } => return local::interface(&from, &to, &out),
+        Command::Interface { from, to, out } => {
+            return local::interface(&from, &to, &out).map(Some);
+        }
         Command::Compare { from, to, out } => {
             let report = local::compare(&from, &to, &out)?;
-            return Ok((
+            return Ok(Some((
                 if report.verdict == EvidenceVerdict::Passed {
                     0
                 } else {
                     3
                 },
                 json!(report),
-            ));
+            )));
         }
-        Command::Release(action) => match action {
-            Release::Export { packet, out } => portable::export(&packet, &out)?,
-            Release::Import { file, out } => portable::import(&file, &out)?,
-            Release::Prepare {
-                live,
-                candidate,
-                build_info,
-                expires_at_ledger,
-                out,
-            } => {
-                return local::prepare(
-                    &live,
-                    &candidate,
-                    build_info.as_deref(),
-                    expires_at_ledger,
-                    &out,
-                );
-            }
-            Release::Upload { packet, live } => return live.upload(&packet),
-            Release::Sign {
-                live,
-                packet,
-                key,
-                manifest_sha256,
-            } => local::sign(&packet, &key, &manifest_sha256, &live)?,
-            Release::Simulate { packet, live } => {
-                return live.invoke(&packet, ledger::Mode::Simulate);
-            }
-            Release::Execute { packet, live } => {
-                return live.invoke(&packet, ledger::Mode::Execute);
-            }
-        },
+        Command::Release(action) => return run_release(action),
         Command::Verify {
             packet,
             network,
             target,
             source,
             tx,
+            rpc_provider,
+            receipt_out,
         } => {
             return match (network, target, source, tx) {
                 (None, None, None, None) => Ok(summary(&verify_packet_offline(&packet)?)),
@@ -303,15 +334,54 @@ fn run(command: Command) -> Result<Output> {
                     network,
                     target,
                     source,
+                    rpc_provider: rpc_provider.unwrap_or_default(),
                 }
-                .reconcile(&packet, &hash),
+                .reconcile(&packet, &hash, receipt_out.as_deref()),
                 _ => anyhow::bail!(
                     "live verification requires --network testnet --target --source and --tx"
                 ),
-            };
+            }
+            .map(Some);
         }
     };
-    Ok((0, value))
+    Ok(Some((0, value)))
+}
+
+fn run_release(action: Release) -> Result<Option<Output>> {
+    let value = match action {
+        Release::Export { packet, out } => portable::export(&packet, &out)?,
+        Release::Import { file, out } => portable::import(&file, &out)?,
+        Release::Prepare {
+            live,
+            candidate,
+            build_info,
+            expires_at_ledger,
+            out,
+        } => {
+            return local::prepare(
+                &live,
+                &candidate,
+                build_info.as_deref(),
+                expires_at_ledger,
+                &out,
+            )
+            .map(Some);
+        }
+        Release::Upload { packet, live } => return live.upload(&packet).map(Some),
+        Release::Sign {
+            live,
+            packet,
+            key,
+            manifest_sha256,
+        } => local::sign(&packet, &key, &manifest_sha256, &live)?,
+        Release::Simulate { packet, live } => {
+            return live.invoke(&packet, ledger::Mode::Simulate).map(Some);
+        }
+        Release::Execute { packet, live } => {
+            return live.invoke(&packet, ledger::Mode::Execute).map(Some);
+        }
+    };
+    Ok(Some((0, value)))
 }
 
 fn generate(algorithm: Algorithm, out: &Path) -> Result<Value> {

@@ -1,0 +1,18 @@
+[package]
+name = "chivyxgurad-space-weather"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "NOAA SWPC space weather snapshots, IONEX TEC grid parser, and pass-quality heuristic"
+
+[dependencies]
+chivyxgurad-protocol = { workspace = true, features = ["std"] }
+chivyxgurad-crypto.workspace = true
+chivyxgurad-space-data.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

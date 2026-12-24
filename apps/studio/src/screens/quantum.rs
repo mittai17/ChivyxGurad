@@ -30,7 +30,7 @@ pub(crate) fn QuantumScreen(workspace: LoadedWorkspace) -> Element {
         section { class: "panel",
             h2 { "Cryptographic readiness inventory" }
             p { class: "muted",
-                "Readiness states mirror chivyxgurad-cli inventory (verified, configured, supported, not supported, unknown)."
+                "Readiness states mirror chivyxgurad inventory (verified, configured, supported, not supported, unknown)."
             }
             table { class: "data-table",
                 thead {

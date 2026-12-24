@@ -7,7 +7,7 @@ This document describes the GitHub Actions workflows and reproducible Soroban co
 Both workflows run on `ubuntu-24.04` with least-privilege permissions (`contents: read`, elevated only in the manual `publish` job for `github-pages`) and pin all third-party actions to full 40-character commit SHAs:
 
 - `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (`v4.4.0`, `persist-credentials: false`)
-- `dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31` (`v1`, honors [`rust-toolchain.toml`](../rust-toolchain.toml))
+- `dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31` (`v1`, explicit inputs match [`rust-toolchain.toml`](../rust-toolchain.toml))
 - `Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0` (`v2.9.3`)
 - `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (`v4.6.2`)
 - `actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa` (`v3.0.1`)
@@ -37,14 +37,41 @@ Triggered on `push` and `pull_request` across two jobs:
    - `git diff --check` (working tree and full repository whitespace/conflict-marker check)
    - Deterministic tracked-file scan blocking `local-keys/`, `*.key`, `*.pem`, `*.sk`, `*.secret`, `.env*` (except `.env.example`), PEM private key headers, and non-fixture Stellar secret seeds
    - Full git history scan via pinned `gitleaks git --no-banner --redact`
-   - `cargo audit` using pinned `cargo-audit 0.23.0`: prints the full unfiltered advisory report and fails closed on any vulnerability other than the two upstream `soroban-sdk 30.1.0` / `soroban-env-host 30.0.1`-locked transitive advisories (`RUSTSEC-2026-0387`, `RUSTSEC-2026-0620`) documented in [`SECURITY.md`](../SECURITY.md) and [`docs/limitations.md`](limitations.md)
+   - `cargo audit` using pinned `cargo-audit 0.23.0`: refreshes the advisory database and checks one JSON result. It prints every vulnerability and warning and fails on scan errors or any vulnerability other than the two exact advisory/package/version tuples in [known limitations](limitations.md#dependency-advisories). A pass does not mean the lockfile is advisory-free.
 
 ## Clean-Checkout Onboarding Verification
 
 To verify the workflows and [`README.md`](../README.md) build steps from a clean checkout without relying on a pre-warmed workspace `target/` directory:
 
-1. Copy all tracked and non-ignored files into a fresh directory and initialize a clean Git repository.
-2. Run the exact `checks` and `security` command sequence (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `--locked`).
-3. Verify byte-identical WASM output (`sha256sum` / `cmp -s`) across independent builds.
+1. In a separate directory, create a detached worktree at the exact reviewed commit: `git worktree add --detach <new-directory> <commit>`. Do not copy untracked files, local settings, or keys. Retain Git history for the history scan.
+2. Run the workflow's exact `checks` and `security` commands (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `--locked`), with a fresh build directory and `RUNNER_TEMP` set.
+3. Verify byte-identical V1 and release-gate WASMs using `cmp` across the two independent Cargo target directories. The other fixture variants are built separately and recorded in `SHA256SUMS`.
 
-Note: Hosted GitHub Actions execution requires a Git remote and repository push by the operator.
+Local verification exercised the dependency gate against real audit output, ran the redacted history scan, and produced matching V1 and release-gate WASMs in separate target directories. The full clean-checkout workflow and GitHub runs are still open. Hosted execution requires an authorized remote and push.
+
+The 2026-12-23 working-tree run passed all 111 tests, including the research registry, with no exclusions. The [verification handoff](submission/phase-1-verification.md) lists the exact commands, local WASM hashes, and dependency and secret scan results. That run does not establish hosted CI or clean-checkout reproducibility for the intended public commit.
+
+## Studio desktop smoke
+
+Generate two `compare` reports from V1: one against buggy V2 (exit `3`, five failures), one against corrected V2 (exit `0`, nine passes). Start Studio with the buggy report:
+
+```bash
+cargo run --locked -p chivyxgurad-studio -- --evidence <buggy-report.json>
+```
+
+Open each of the nine sidebar areas: **Command Center**, **Smart Contract Explorer**, **Contract Intelligence**, **Regression Findings**, **Quantum Security**, **Release Management**, **Policy & Authorization**, **Evidence Explorer**, and **Transaction Explorer**. In **Regression Findings**, select **Fail / Error**, then **Passed**, and check the rows change. Replace the evidence path with the corrected report and load it. Verify the passing result replaces the buggy report. Load a nonexistent path and check that the old comparison is no longer shown; then select **Clear** and check the empty state. If using Xvfb on a Wayland host, unset `WAYLAND_DISPLAY` and set `GDK_BACKEND=x11` for the smoke process. This checks local report interactions, not live RPC or a populated Testnet packet.
+
+The local 2026-12-23 native QA harness recorded **44 checks, 0 failures** with screenshots and AT-SPI accessible-text captures under `/tmp/opencode/chivyx-studio-qa2/run1/` (local temporary evidence, not a published artifact). It covered all nine screens, buggy/corrected/malformed/incomplete reports, standalone receipt and unmatched event labels, command-palette search/filter/Enter/Escape focus restoration, keyboard Tab, and 1024×768, 900×700, and 720×640 desktop layouts. Smart Contract Explorer's release-history and observed-event tables are stacked full-width to avoid desktop column squeezing.
+
+## CLI dashboard and completion smoke
+
+Build with the optional dashboard feature and verify streaming commands reject JSON:
+
+```bash
+cargo build --locked -p chivyxgurad-cli --features dashboard
+target/debug/chivyxgurad completions bash > /tmp/chivyxgurad.bash
+target/debug/chivyxgurad --json dashboard --packet <DIR>
+target/debug/chivyxgurad dashboard --packet <DIR>
+```
+
+The completion script prints to stdout (all five shells exit `0`); `dashboard` without a TTY or with `--json` exits `2`. In a PTY, the local 2026-12-23 run of 34 checks / 0 failures exercised **Verify**, **Comparison**, and **Receipt**, keyboard tab/back-tab, End/Home/PageDown/PageUp/arrow scrolling, `r` reload, `q` and `Ctrl+C` exit with alternate-screen/cursor restoration, `NO_COLOR`, explicit `--report` override, packet `report.json` fallback, missing `receipt.json` honesty, and the small-terminal resize guard. The dashboard never contacts RPC and has no signing, release-approval, deployment, or submission action.

@@ -21,7 +21,7 @@ pub(crate) fn ComparisonScreen(workspace: LoadedWorkspace) -> Element {
             EmptyPanel {
                 title: "No comparison or interface report loaded".to_owned(),
                 reason: "Load a packet containing report.json, a standalone differential report.json, or an interface-report.json file.".to_owned(),
-                command_hint: "chivyxgurad-cli compare --from <V1.wasm> --to <V2.wasm> --out report.json".to_owned(),
+                command_hint: "chivyxgurad compare --from <V1.wasm> --to <V2.wasm> --out report.json".to_owned(),
             }
         } else {
             if let Some(report) = diff {
@@ -92,6 +92,9 @@ pub(crate) fn ComparisonScreen(workspace: LoadedWorkspace) -> Element {
                             }
                             p { class: "muted",
                                 "Static inspection of exports, imports, protocol metadata, and contractspecv0 signatures without executing WASM."
+                            }
+                            if workspace.active_interface_report().is_none() {
+                                p { "Standalone report — not matched to the active WASM pair." }
                             }
                             dl { class: "kv-grid",
                                 dt { "Baseline WASM" }

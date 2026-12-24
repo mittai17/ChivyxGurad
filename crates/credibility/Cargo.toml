@@ -1,0 +1,20 @@
+[package]
+name = "chivyxgurad-credibility"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Independent dense oracle harness and probability validation suite"
+
+[dependencies]
+chivyxgurad-protocol = { workspace = true, features = ["std"] }
+chivyxgurad-crypto.workspace = true
+chivyxgurad-space-data.workspace = true
+chivyxgurad-conjunction.workspace = true
+chivyxgurad-collision-pc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -383,10 +383,11 @@ fn inspect_history_packet(dir: &Path, ws: &mut LoadedWorkspace) -> Option<Releas
 
 /// Parses `submission.txt` strictly without elevating unconfirmed hashes to success.
 pub(crate) fn parse_submission_journal(bytes: &[u8]) -> SubmissionJournal {
+    let malformed = || SubmissionJournal::Malformed {
+        raw_preview: malformed_preview(bytes),
+    };
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return SubmissionJournal::Malformed {
-            raw_preview: "<non-utf8 submission journal>".to_owned(),
-        };
+        return malformed();
     };
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default().trim();
@@ -395,9 +396,7 @@ pub(crate) fn parse_submission_journal(bytes: &[u8]) -> SubmissionJournal {
 
     let is_hash = hex::decode(first).is_ok_and(|decoded| decoded.len() == 32);
     if !is_hash || has_third {
-        return SubmissionJournal::Malformed {
-            raw_preview: text.chars().take(64).collect(),
-        };
+        return malformed();
     }
 
     match second {
@@ -407,13 +406,41 @@ pub(crate) fn parse_submission_journal(bytes: &[u8]) -> SubmissionJournal {
         Some("FAILED") => SubmissionJournal::Failed {
             tx_hash: first.to_ascii_lowercase(),
         },
-        Some(_) => SubmissionJournal::Malformed {
-            raw_preview: text.chars().take(64).collect(),
-        },
+        Some(_) => malformed(),
+    }
+}
+
+/// Produces a bounded, printable preview of malformed local journal bytes.
+fn malformed_preview(bytes: &[u8]) -> String {
+    let mut preview = String::new();
+    for &byte in bytes.iter().take(48) {
+        if byte.is_ascii_graphic() || byte == b' ' {
+            preview.push(char::from(byte));
+        } else {
+            preview.push('\u{fffd}');
+        }
+    }
+    if bytes.len() > 48 {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        preview
     }
 }
 
 fn add_contextual_warnings(ws: &mut LoadedWorkspace) {
+    if ws.interface_report.is_some() && ws.active_interface_report().is_none() {
+        ws.warnings.push("Interface report does not match the active WASM pair. It is listed separately in Contract comparison.".to_owned());
+    }
+    if ws
+        .event_pages
+        .iter()
+        .any(|page| !ws.event_page_in_scope(page))
+    {
+        ws.warnings.push("An indexed event page could not be matched to the active target and network. It is listed separately in Testnet history.".to_owned());
+    }
     if ws.verification.is_none() && ws.diff_report.is_some() {
         ws.warnings.push(
             "Unsigned differential comparison loaded. Without a signed release packet, this report cannot authorize a contract upgrade."
@@ -477,7 +504,7 @@ fn build_release_history(ws: &mut LoadedWorkspace) {
             release_seq: Some(receipt.release_seq),
             target_version: Some(receipt.target_version),
             policy_epoch: Some(receipt.policy_epoch),
-            status: StudioStatus::from_release_status(receipt.status),
+            status: StudioStatus::ImportedReceipt,
             wasm_hash_hex: Some(hex::encode(receipt.new_wasm_hash)),
             tx_hash: Some(receipt.tx_hash.clone()),
             ledger: Some(receipt.ledger),
@@ -491,16 +518,21 @@ fn build_release_history(ws: &mut LoadedWorkspace) {
         .filter_map(|e| e.tx_hash.as_ref().map(|t| t.to_ascii_lowercase()))
         .collect();
 
-    for page in &ws.event_pages {
+    let mut indexed = Vec::new();
+    for page in ws
+        .event_pages
+        .iter()
+        .filter(|page| ws.event_page_in_scope(page))
+    {
         for ev in &page.events {
             let normalized = ev.tx_hash.to_ascii_lowercase();
             if known_txs.insert(normalized) {
-                ws.release_history.push(ReleaseHistoryEntry {
+                indexed.push(ReleaseHistoryEntry {
                     label: format!("Event {}", ev.id),
                     release_seq: None,
                     target_version: None,
                     policy_epoch: None,
-                    status: StudioStatus::Executed,
+                    status: StudioStatus::IndexedEvent,
                     wasm_hash_hex: None,
                     tx_hash: Some(ev.tx_hash.clone()),
                     ledger: Some(ev.ledger),
@@ -508,4 +540,5 @@ fn build_release_history(ws: &mut LoadedWorkspace) {
             }
         }
     }
+    ws.release_history.extend(indexed);
 }

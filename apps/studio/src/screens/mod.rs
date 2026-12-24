@@ -1,6 +1,7 @@
-//! Screen components for all eight Phase 4 ChivyxGurad Studio surfaces.
+//! Screen components for the ChivyxGurad Studio release-assurance workspace.
 
 pub(crate) mod comparison;
+pub(crate) mod explorer;
 pub(crate) mod findings;
 pub(crate) mod history;
 pub(crate) mod overview;

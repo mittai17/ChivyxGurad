@@ -747,7 +747,7 @@ mod tests {
         ContractId32, Digest32, KeyId, NetworkId32, RELEASE_DOMAIN_V1, SignerRole,
     };
     use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-    use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey, signature::Signer as _};
+    use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey};
     use sha2::{Digest, Sha256};
     use soroban_sdk::testutils::{Address as _, EnvTestConfig, Ledger as _};
 

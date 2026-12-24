@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   local-evidence:
     runs-on: ubuntu-24.04
@@ -24,6 +28,10 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32v1-none, wasm32-unknown-unknown
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -66,12 +74,12 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
-        if: inputs.publish && github.ref_name == github.event.repository.default_branch
+        if: inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         with:
           path: demo/pages
 
   publish:
-    if: inputs.publish && github.ref_name == github.event.repository.default_branch
+    if: inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: local-evidence
     runs-on: ubuntu-24.04
     permissions:

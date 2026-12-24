@@ -21,7 +21,7 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
     let mut filter = use_signal(|| ScenarioFilter::All);
     let status = workspace.overall_status();
     let diff = workspace.active_diff_report();
-    let iface = workspace.interface_report.as_ref();
+    let iface = workspace.active_interface_report();
     let verification = workspace.verification.as_ref();
 
     let has_any = diff.is_some() || iface.is_some() || verification.is_some();
@@ -39,7 +39,7 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
             EmptyPanel {
                 title: "No test or verification findings loaded".to_owned(),
                 reason: "Load a comparison report (report.json), interface report (interface-report.json), or release packet to inspect observed findings.".to_owned(),
-                command_hint: "chivyxgurad-cli compare --from <V1.wasm> --to <V2.wasm> --out report.json".to_owned(),
+                command_hint: "chivyxgurad compare --from <V1.wasm> --to <V2.wasm> --out report.json".to_owned(),
             }
         } else {
             if let Some(ver) = verification {
@@ -170,6 +170,7 @@ pub(crate) fn FindingsScreen(workspace: LoadedWorkspace) -> Element {
                                         button {
                                             r#type: "button",
                                             class: if active_filter == mode { "filter-btn active" } else { "filter-btn" },
+                                            "aria-pressed": if active_filter == mode { "true" } else { "false" },
                                             onclick: move |_| filter.set(mode),
                                             "{label}"
                                         }

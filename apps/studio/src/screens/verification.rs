@@ -29,7 +29,7 @@ pub(crate) fn VerificationScreen(workspace: LoadedWorkspace) -> Element {
                 body: if report.is_verified {
                     "Offline artifacts, hybrid signatures, policy bindings, and live ledger TxOutcome all passed.".to_owned()
                 } else {
-                    "Studio runs verify_packet_offline without network access. Confirm live TxOutcome and ledger executable state using chivyxgurad-cli verify."
+                    "Studio runs verify_packet_offline without network access. Confirm live TxOutcome and ledger executable state using chivyxgurad verify."
                         .to_owned()
                 },
             }
@@ -124,7 +124,7 @@ pub(crate) fn VerificationScreen(workspace: LoadedWorkspace) -> Element {
             EmptyPanel {
                 title: "No release packet directory loaded".to_owned(),
                 reason: "Provide a packet directory containing manifest.bin, candidate.wasm, report.json, signatures, and policy-public.json to run independent seven-check verification.".to_owned(),
-                command_hint: "chivyxgurad-cli verify --packet <PACKET_DIR>".to_owned(),
+                command_hint: "chivyxgurad verify --packet <PACKET_DIR>".to_owned(),
             }
         }
     }

@@ -520,7 +520,7 @@ mod tests {
         ReleaseManifestV1,
     };
     use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-    use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey, signature::Signer as _};
+    use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey};
     use sha2::{Digest, Sha256};
     use soroban_sdk::{
         Executable,

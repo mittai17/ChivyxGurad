@@ -134,7 +134,7 @@ pub(crate) fn PolicyScreen(workspace: LoadedWorkspace) -> Element {
             EmptyPanel {
                 title: "No policy-public.json loaded".to_owned(),
                 reason: "Load a release packet or a policy-public.json file to inspect pinned classical/PQ keys, roles, policy epoch, and independent reviewer configuration.".to_owned(),
-                command_hint: "chivyxgurad-cli --network testnet --target <C...> --source <ALIAS> init --out policy-public.json".to_owned(),
+                command_hint: "chivyxgurad --network testnet --target <C...> --source <ALIAS> init --out policy-public.json".to_owned(),
             }
         }
 

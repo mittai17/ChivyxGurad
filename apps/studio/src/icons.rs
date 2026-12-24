@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IconKind {
     Overview,
+    Explorer,
     Comparison,
     Findings,
     Quantum,
@@ -13,6 +14,7 @@ pub(crate) enum IconKind {
     Policy,
     Verification,
     History,
+    Search,
 }
 
 /// Renders a crisp 18x18 geometric SVG icon.
@@ -20,6 +22,9 @@ pub(crate) enum IconKind {
 pub(crate) fn NavIcon(kind: IconKind) -> Element {
     let path = match kind {
         IconKind::Overview => "M3 3h6v6H3zM11 3h6v4h-6zM11 9h6v8h-6zM3 11h6v6H3z",
+        IconKind::Explorer => {
+            "M10 2.5l6.5 3.75v7.5L10 17.5l-6.5-3.75v-7.5zM3.5 6.25L10 10l6.5-3.75M10 10v7.5"
+        }
         IconKind::Comparison => "M7 4H4v12h3M13 4h3v12h-3M10 3v14",
         IconKind::Findings => "M10 3L2.5 16.5h15L10 3zM10 8v4M10 14.5h.01",
         IconKind::Quantum => {
@@ -31,6 +36,7 @@ pub(crate) fn NavIcon(kind: IconKind) -> Element {
         }
         IconKind::Verification => "M4 4.5h12v11H4zM7 9l2 2 4-4",
         IconKind::History => "M10 5v5l3.5 2M17 10a7 7 0 11-2.05-4.95",
+        IconKind::Search => "M13.5 8a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0zM12 12l5 5",
     };
 
     rsx! {

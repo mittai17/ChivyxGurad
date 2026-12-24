@@ -1,0 +1,25 @@
+[package]
+name = "chivyxgurad-space-evidence-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Soroban no_std registry enforcing Ed25519 + ML-DSA-65 over SpaceEvidenceManifestV1"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+soroban-sdk.workspace = true
+chivyxgurad-protocol.workspace = true
+chivyxgurad-guard-interface.workspace = true
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+ed25519-dalek.workspace = true
+ml-dsa.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

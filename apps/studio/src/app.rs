@@ -1,5 +1,7 @@
 //! Root interactive Dioxus application shell for ChivyxGurad Studio.
 
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
 use crate::components::{NoticeBanner, StatusBadge};
@@ -7,14 +9,15 @@ use crate::icons::{IconKind, NavIcon};
 use crate::loader::load_workspace;
 use crate::model::{EvidenceInputs, LoadedWorkspace, Screen, StatusTone};
 use crate::screens::{
-    comparison::ComparisonScreen, findings::FindingsScreen, history::HistoryScreen,
-    overview::OverviewScreen, policy::PolicyScreen, quantum::QuantumScreen, release::ReleaseScreen,
-    verification::VerificationScreen,
+    comparison::ComparisonScreen, explorer::ExplorerScreen, findings::FindingsScreen,
+    history::HistoryScreen, overview::OverviewScreen, policy::PolicyScreen, quantum::QuantumScreen,
+    release::ReleaseScreen, verification::VerificationScreen,
 };
 
 const fn icon_for(screen: Screen) -> IconKind {
     match screen {
         Screen::Overview => IconKind::Overview,
+        Screen::Explorer => IconKind::Explorer,
         Screen::Comparison => IconKind::Comparison,
         Screen::Findings => IconKind::Findings,
         Screen::Quantum => IconKind::Quantum,
@@ -43,18 +46,60 @@ pub(crate) fn StudioApp(
             || !inputs.mldsa_resources.is_empty()
     });
     let mut workspace = use_signal(|| preloaded.unwrap_or_else(|| load_workspace(&inputs)));
+    let mut palette_open = use_signal(|| false);
+    let mut palette_query = use_signal(String::new);
+    let mut palette_index = use_signal(|| 0_usize);
+    let mut palette_trigger = use_signal(|| None::<Rc<MountedData>>);
+
+    let mut open_palette = move || {
+        palette_query.set(String::new());
+        palette_index.set(0);
+        palette_open.set(true);
+    };
+    let mut close_palette = move || {
+        palette_open.set(false);
+        if let Some(trigger) = palette_trigger() {
+            spawn(async move {
+                let _ = trigger.set_focus(true).await;
+            });
+        }
+    };
+    let mut open_result = move |item| {
+        screen.set(item);
+        close_palette();
+    };
 
     let active_screen = screen();
     let ws = workspace();
     let status = ws.overall_status();
+    let network = ws.network_context();
+    let results: Vec<_> = Screen::ALL
+        .into_iter()
+        .filter(|item| item.matches_query(&palette_query.read()))
+        .collect();
+    let keyboard_results = results.clone();
 
     rsx! {
         style { {include_str!("studio.css")} }
         div { class: "studio-shell",
+            onkeydown: move |event| {
+                if event.is_composing() || event.is_auto_repeating() {
+                    return;
+                }
+                if event.modifiers().intersects(Modifiers::CONTROL | Modifiers::META)
+                    && matches!(event.key(), Key::Character(key) if key.eq_ignore_ascii_case("k"))
+                {
+                    event.prevent_default();
+                    if palette_open() { close_palette(); } else { open_palette(); }
+                } else if event.key() == Key::Escape && palette_open() {
+                    event.prevent_default();
+                    close_palette();
+                }
+            },
             aside { class: "sidebar", "aria-label": "Workspace navigation",
                 div { class: "brand-bar",
                     strong { class: "brand-name", "ChivyxGurad Studio" }
-                    span { class: "brand-tag", "Read-only offline review" }
+                    span { class: "brand-tag", "Release assurance workspace" }
                 }
                 nav { class: "nav-list",
                     for (idx, item) in Screen::ALL.into_iter().enumerate() {
@@ -84,13 +129,103 @@ pub(crate) fn StudioApp(
                         StatusBadge { status }
                     }
                     p { class: "sidebar-note",
-                        "No private keys, no silent signing, and no live RPC trust without CLI verification."
+                        "Local review only. No signing or submissions in Studio."
                     }
                 }
             }
 
             div { class: "workspace-column",
                 header { class: "source-bar",
+                    div { class: "workspace-toolbar",
+                        div { class: "network-context",
+                            span { class: "badge badge-sm tone-neutral", "Offline · read only" }
+                            span { "{network}" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "btn-secondary command-trigger",
+                            "aria-expanded": palette_open(),
+                            "aria-controls": "workspace-palette",
+                            "aria-keyshortcuts": "Control+K Meta+K",
+                            onmounted: move |event| palette_trigger.set(Some(event.data())),
+                            onclick: move |_| {
+                                if palette_open() { close_palette(); } else { open_palette(); }
+                            },
+                            NavIcon { kind: IconKind::Search }
+                            span { "Search workspace" }
+                            kbd { "Ctrl/⌘ K" }
+                        }
+                    }
+                    if palette_open() {
+                        section {
+                            id: "workspace-palette",
+                            class: "command-palette",
+                            "aria-label": "Workspace command palette",
+                            div { class: "source-row",
+                                label { class: "sr-only", r#for: "workspace-search", "Search workspace pages" }
+                                input {
+                                    id: "workspace-search",
+                                    class: "path-input",
+                                    placeholder: "Search pages, e.g. receipts or WASM",
+                                    value: palette_query(),
+                                    onmounted: move |event| async move {
+                                        let _ = event.set_focus(true).await;
+                                    },
+                                    oninput: move |event| {
+                                        palette_query.set(event.value());
+                                        palette_index.set(0);
+                                    },
+                                    onkeydown: move |event| {
+                                        if event.is_composing() || keyboard_results.is_empty() {
+                                            return;
+                                        }
+                                        let index = palette_index();
+                                        match event.key() {
+                                            Key::ArrowDown => {
+                                                event.prevent_default();
+                                                palette_index.set((index + 1) % keyboard_results.len());
+                                            }
+                                            Key::ArrowUp => {
+                                                event.prevent_default();
+                                                palette_index.set((index + keyboard_results.len() - 1) % keyboard_results.len());
+                                            }
+                                            Key::Enter => {
+                                                event.prevent_default();
+                                                if let Some(item) = keyboard_results.get(index) {
+                                                    open_result(*item);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                }
+                                button { class: "btn-secondary", r#type: "button", onclick: move |_| close_palette(), "Close" }
+                            }
+                            p { class: "muted", role: "status",
+                                if results.is_empty() {
+                                    "No pages match. Try a page name, WASM, or receipts."
+                                } else {
+                                    "{results.len()} matching pages. Use Tab or arrow keys, Enter to open, Esc to close."
+                                }
+                            }
+                            ul { class: "nav-list command-results",
+                                for (index, item) in results.into_iter().enumerate() {
+                                    li { key: "{item.title()}",
+                                        button {
+                                            r#type: "button",
+                                            class: if index == palette_index() { "nav-item active" } else { "nav-item" },
+                                            onclick: move |_| open_result(item),
+                                            NavIcon { kind: icon_for(item) }
+                                            span { "{item.title()}" }
+                                            if index == palette_index() {
+                                                span { class: "sr-only", " (Enter opens this page)" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     form {
                         class: "source-form",
                         onsubmit: move |e| {
@@ -116,6 +251,7 @@ pub(crate) fn StudioApp(
                             button {
                                 class: "btn-secondary",
                                 r#type: "button",
+                                "aria-expanded": if show_supplemental() { "true" } else { "false" },
                                 onclick: move |_| {
                                     let current = show_supplemental();
                                     show_supplemental.set(!current);
@@ -195,6 +331,7 @@ pub(crate) fn StudioApp(
                                 on_navigate: move |next| screen.set(next),
                             }
                         },
+                        Screen::Explorer => rsx! { ExplorerScreen { workspace: ws } },
                         Screen::Comparison => rsx! { ComparisonScreen { workspace: ws } },
                         Screen::Findings => rsx! { FindingsScreen { workspace: ws } },
                         Screen::Quantum => rsx! { QuantumScreen { workspace: ws } },

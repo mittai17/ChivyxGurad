@@ -22,23 +22,27 @@ pub(crate) fn HistoryScreen(workspace: LoadedWorkspace) -> Element {
         NoticeBanner {
             tone: StatusTone::Neutral,
             title: "Ledger observation vs independent release verification".to_owned(),
-            body: "Indexed RPC events and stored receipt.json files record observed chain activity. Final release verification still requires running chivyxgurad-cli verify against live Testnet RPC.".to_owned(),
+            body: "Studio imports local event and receipt files. It does not confirm their finality. For independent verification, run chivyxgurad verify against live Testnet RPC.".to_owned(),
         }
 
         if !has_any {
             EmptyPanel {
                 title: "No Testnet receipts or indexed event pages loaded".to_owned(),
-                reason: "Load a packet with receipt.json / submission.txt, or supply an EventPage JSON produced by chivyxgurad-cli index-events.".to_owned(),
-                command_hint: "chivyxgurad-cli --network testnet --target <C...> index-events --start-ledger <N> --out event-page.json".to_owned(),
+                reason: "Load a packet with receipt.json / submission.txt, or supply an EventPage JSON produced by chivyxgurad index-events.".to_owned(),
+                command_hint: "chivyxgurad --network testnet --target <C...> index-events --start-ledger <N> --out event-page.json".to_owned(),
             }
         } else {
             if let Some(rec) = receipt {
                 {
-                    let rec_status = StudioStatus::from_release_status(rec.status);
+                    let rec_status = if status == StudioStatus::Executed {
+                        StudioStatus::Executed
+                    } else {
+                        StudioStatus::ImportedReceipt
+                    };
                     rsx! {
                         section { class: "panel",
                             div { class: "panel-header",
-                                h2 { "Stored execution receipt (receipt.json)" }
+                                h2 { "Stored receipt (receipt.json)" }
                                 StatusBadge { status: rec_status }
                             }
                             dl { class: "kv-grid",
@@ -118,6 +122,9 @@ pub(crate) fn HistoryScreen(workspace: LoadedWorkspace) -> Element {
                     div { class: "panel-header",
                         h2 { "Indexed event page #{idx + 1} · {page.network}" }
                         span { class: "mono-pill", "{page.events.len()} events" }
+                    }
+                    if !workspace.event_page_in_scope(page) {
+                        p { "Standalone event page — not matched to the active target and network." }
                     }
                     dl { class: "kv-grid",
                         dt { "Contract ID" } dd { HashCode { hex_value: page.contract_id.clone() } }

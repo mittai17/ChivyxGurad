@@ -9,7 +9,8 @@ use chivyxgurad_evidence::{
 use chivyxgurad_protocol::{Digest32, SignerRole};
 use chivyxgurad_runner::read_wasm_bounded;
 use chivyxgurad_stellar::{
-    InvokeOptions, SourceAccount, StellarClient, StellarError, StellarNetwork, TxOutcome,
+    CommandOutput, CommandRunner, CommandSpec, InvokeOptions, NetworkConfig, ProcessCommandRunner,
+    SourceAccount, StellarClient, StellarError, StellarNetwork, TxOutcome,
 };
 use chivyxgurad_verifier::{verify_packet_offline, verify_packet_with_receipt};
 use serde_json::{Value, json};
@@ -17,11 +18,44 @@ use std::{
     fs::File,
     io::{self, IsTerminal, Write},
     path::Path,
-    time::Duration,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 use stellar_strkey::Contract;
 
 const NET: StellarNetwork = StellarNetwork::Testnet;
+const TATUM_TESTNET: &str = "https://stellar-testnet-soroban.gateway.tatum.io";
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub(super) enum RpcProvider {
+    #[default]
+    Sdf,
+    Tatum,
+}
+
+// A Stellar CLI command can make several upstream requests. Space commands
+// farther apart than direct RPC calls on the public, rate-limited endpoint.
+static NEXT_PUBLIC_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Debug)]
+struct LiveRunner(RpcProvider);
+
+impl CommandRunner for LiveRunner {
+    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, StellarError> {
+        if matches!(self.0, RpcProvider::Tatum) && spec.args.iter().any(|arg| arg == TATUM_TESTNET)
+        {
+            let mut next = NEXT_PUBLIC_REQUEST.lock().expect("public RPC pacing lock");
+            if let Some(instant) = *next {
+                thread::sleep(instant.saturating_duration_since(Instant::now()));
+            }
+            *next = Some(
+                Instant::now() + Duration::from_secs(if spec.program == "curl" { 13 } else { 60 }),
+            );
+        }
+        ProcessCommandRunner::new().run(spec)
+    }
+}
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Scope {
@@ -33,6 +67,9 @@ pub(super) struct Scope {
     /// Stellar CLI identity name.
     #[arg(long)]
     pub(super) source: SourceAccount,
+    /// Select an explicit Stellar Testnet RPC provider.
+    #[arg(long, value_enum, default_value_t)]
+    pub(super) rpc_provider: RpcProvider,
 }
 
 #[derive(Clone, Copy)]
@@ -59,15 +96,6 @@ fn validate_scope(packet: &ReleasePacket) -> Result<()> {
     Ok(())
 }
 
-fn validate_proposal(packet: &ReleasePacket) -> Result<()> {
-    validate_scope(packet)?;
-    ensure!(
-        StellarClient::new(NET).latest_ledger()? < packet.manifest.expires_at_ledger,
-        "proposal has expired"
-    );
-    Ok(())
-}
-
 fn record_hash(file: &mut File, hash: &str) -> Result<(), StellarError> {
     writeln!(file, "{hash}")
         .and_then(|()| file.sync_all())
@@ -78,10 +106,21 @@ fn record_hash(file: &mut File, hash: &str) -> Result<(), StellarError> {
 }
 
 impl Scope {
-    pub(super) fn fetch_wasm(hash: Digest32) -> Result<Vec<u8>> {
+    fn client(&self) -> Result<StellarClient<LiveRunner>> {
+        let config = match self.rpc_provider {
+            RpcProvider::Sdf => NetworkConfig::new(NET),
+            RpcProvider::Tatum => NetworkConfig::with_rpc_url(NET, TATUM_TESTNET)?,
+        };
+        Ok(StellarClient::with_runner(
+            config,
+            LiveRunner(self.rpc_provider),
+        )?)
+    }
+
+    pub(super) fn fetch_wasm(&self, hash: Digest32) -> Result<Vec<u8>> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("contract.wasm");
-        StellarClient::new(NET).fetch_wasm(hash, &path)?;
+        self.client()?.fetch_wasm(hash, &path)?;
         let bytes = read_wasm_bounded(&path)?;
         ensure!(
             sha256(&bytes) == hash,
@@ -91,7 +130,11 @@ impl Scope {
     }
 
     pub(super) fn check_current(&self, packet: &ReleasePacket) -> Result<()> {
-        validate_proposal(packet)?;
+        validate_scope(packet)?;
+        ensure!(
+            self.client()?.latest_ledger()? < packet.manifest.expires_at_ledger,
+            "proposal has expired"
+        );
         ensure!(
             packet.policy_public.as_ref() == Some(&self.policy()?),
             "current Testnet policy differs from packet"
@@ -129,11 +172,11 @@ impl Scope {
             sha256(candidate) == hash,
             "candidate digest differs from approval"
         );
-        let client = StellarClient::new(NET);
+        let client = self.client()?;
         let journal = dir.join("upload.txt");
         if !journal.try_exists()? {
             // Installing a content-addressed WASM that is already present is a no-op.
-            if let Ok(installed) = Self::fetch_wasm(hash) {
+            if let Ok(installed) = self.fetch_wasm(hash) {
                 ensure!(
                     installed == candidate,
                     "installed WASM differs from approved candidate"
@@ -166,7 +209,7 @@ impl Scope {
             return Ok((3, json!({"status":"Failed","tx":tx_hash})));
         }
         ensure!(
-            Self::fetch_wasm(hash)? == candidate,
+            self.fetch_wasm(hash)? == candidate,
             "installed WASM differs from approved candidate"
         );
         Ok((
@@ -179,7 +222,7 @@ impl Scope {
         let id = Contract::from_string(&self.target)
             .map_err(|_| anyhow::anyhow!("invalid contract ID"))?
             .0;
-        let client = StellarClient::new(NET);
+        let client = self.client()?;
         let p = client.query_policy(&self.target, &self.source)?;
         ensure!(
             p.gate_contract_id.0 == id
@@ -233,7 +276,7 @@ impl Scope {
             .pq_signature
             .as_ref()
             .context("missing ML-DSA-65 signature")?;
-        let client = StellarClient::new(NET);
+        let client = self.client()?;
         let opts = InvokeOptions::default();
         let sim = client.simulate_approve_and_execute(
             &self.target,
@@ -278,20 +321,22 @@ impl Scope {
         self.finish(dir, &tx, Some(&dir.join(FILE_RECEIPT)))
     }
 
-    pub(super) fn reconcile(&self, dir: &Path, hash: &str) -> Result<Output> {
+    pub(super) fn reconcile(
+        &self,
+        dir: &Path,
+        hash: &str,
+        receipt_path: Option<&Path>,
+    ) -> Result<Output> {
         let packet = ReleasePacket::read_from_dir(dir)?;
         validate_scope(&packet)?;
         ensure!(
             format!("{}", Contract(packet.manifest.target_contract_id.0)) == self.target,
             "wrong target"
         );
-        let tx = StellarClient::new(NET).poll_tx_outcome(
-            hash,
-            Some(&self.target),
-            10,
-            Duration::from_secs(2),
-        )?;
-        self.finish(dir, &tx, None)
+        let tx =
+            self.client()?
+                .poll_tx_outcome(hash, Some(&self.target), 10, Duration::from_secs(2))?;
+        self.finish(dir, &tx, receipt_path)
     }
 
     fn finish(&self, dir: &Path, tx: &TxOutcome, receipt_path: Option<&Path>) -> Result<Output> {
@@ -301,7 +346,7 @@ impl Scope {
         let packet = ReleasePacket::read_from_dir(dir)?;
         validate_scope(&packet)?;
         let m = packet.manifest;
-        let client = StellarClient::new(NET);
+        let client = self.client()?;
         let Some(r) = client.query_release_receipt(&self.target, &self.source, m.release_seq)?
         else {
             return Ok((
@@ -354,5 +399,34 @@ impl Scope {
         let (code, mut value) = summary(&report);
         value["tx"] = json!(tx.tx_hash);
         Ok((code, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_rpc_provider_keeps_testnet_scope() -> Result<()> {
+        let mut scope = Scope {
+            network: "testnet".into(),
+            target: String::new(),
+            source: "fixture".parse()?,
+            rpc_provider: RpcProvider::default(),
+        };
+        let default = scope.client()?;
+        ensure!(
+            default.config().rpc_url == NET.default_rpc_url(),
+            "default RPC changed"
+        );
+        scope.rpc_provider = RpcProvider::Tatum;
+        let alternate = scope.client()?;
+        ensure!(
+            alternate.config().rpc_url == TATUM_TESTNET
+                && alternate.config().network == NET
+                && alternate.config().network_passphrase == NET.network_passphrase(),
+            "alternate RPC changed Testnet scope"
+        );
+        Ok(())
     }
 }

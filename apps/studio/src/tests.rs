@@ -357,12 +357,16 @@ fn build_draft_packet_dir(dir: &Path, verdict: EvidenceVerdict) -> ReleasePacket
     packet
 }
 
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&#38;")
+}
+
 #[test]
-fn empty_workspace_renders_all_eight_screens_honestly() {
+fn empty_workspace_renders_all_nine_screens_honestly() {
     for screen in Screen::ALL {
         let html = render_screen(screen, EvidenceInputs::default(), None);
         assert!(
-            html.contains(screen.title()),
+            html.contains(&html_escape(screen.title())),
             "missing title for screen {screen:?}"
         );
         assert!(
@@ -436,7 +440,7 @@ fn golden_hybrid_signatures_verify_and_render_across_all_screens() {
     for screen in Screen::ALL {
         let html = render_screen(screen, inputs.clone(), Some(ws.clone()));
         assert!(
-            html.contains(screen.title()),
+            html.contains(&html_escape(screen.title())),
             "screen {screen:?} title missing"
         );
     }
@@ -447,10 +451,25 @@ fn golden_hybrid_signatures_verify_and_render_across_all_screens() {
         "Quantum screen should render real ML-DSA-65 host metering"
     );
 
+    let mut matching = ws.event_pages[0].clone();
+    matching.contract_id = stellar_strkey::Contract(policy.target_contract_id)
+        .to_string()
+        .as_str()
+        .to_owned();
+    matching.network = "testnet".to_owned();
+    assert!(ws.event_page_in_scope(&matching), "matching event scope");
+    matching.network = "futurenet".to_owned();
+    assert!(!ws.event_page_in_scope(&matching), "wrong network");
+    assert!(
+        ws.release_history
+            .iter()
+            .all(|entry| entry.status != StudioStatus::IndexedEvent)
+    );
     let history_html = render_screen(Screen::History, inputs, Some(ws));
     assert!(
-        history_html.contains("https://stellar.expert/explorer/testnet/tx/abcdef0123456789"),
-        "History screen should render Testnet explorer link for indexed event"
+        history_html.contains("https://stellar.expert/explorer/testnet/tx/abcdef0123456789")
+            && history_html.contains("Standalone event page"),
+        "History should retain unrelated events without attributing them to the release"
     );
 }
 
@@ -489,12 +508,22 @@ fn detects_failed_diff_report_and_incompatible_interface() {
         "Findings screen must show removed export from Incompatible InterfaceReport"
     );
 
-    let comparison_html = render_screen(Screen::Comparison, inputs, Some(ws));
+    let comparison_html = render_screen(Screen::Comparison, inputs.clone(), Some(ws));
     assert!(
         comparison_html.contains("Unsigned behavioral comparison")
             && comparison_html.contains("INCOMPATIBLE"),
         "Comparison screen must warn on unsigned report and show INCOMPATIBLE badge"
     );
+
+    let mut iface = iface;
+    iface.candidate_sha256 = [0x99; 32];
+    fs::write(&iface_path, iface.to_canonical_json().expect("json")).expect("replace iface");
+    let ws = load_workspace(&inputs);
+    assert!(ws.active_interface_report().is_none());
+    let findings_html = render_screen(Screen::Findings, inputs.clone(), Some(ws.clone()));
+    assert!(!findings_html.contains("Removed export:"));
+    let comparison_html = render_screen(Screen::Comparison, inputs, Some(ws));
+    assert!(comparison_html.contains("Standalone report"));
 }
 
 #[test]
@@ -530,7 +559,7 @@ fn tampered_packet_and_bad_signature_fail_closed() {
 }
 
 #[test]
-fn all_twelve_studio_statuses_render_accurately() {
+fn release_lifecycle_and_pending_statuses_render_accurately() {
     let dir = TempDir::new("all-statuses");
     let _packet = build_draft_packet_dir(dir.path(), EvidenceVerdict::Passed);
     // Remove candidate.wasm requirement by inspecting verification report directly or building
@@ -691,9 +720,12 @@ fn parses_receipt_event_page_and_resources_and_rejects_malformed_json() {
     });
     assert_eq!(
         ws.overall_status(),
-        StudioStatus::Executed,
-        "standalone Executed receipt should show Executed"
+        StudioStatus::ImportedReceipt,
+        "standalone receipt cannot establish execution"
     );
+    assert_eq!(ws.release_history[0].status, StudioStatus::ImportedReceipt);
+    let history = render_screen(Screen::History, EvidenceInputs::default(), Some(ws));
+    assert!(history.contains("Imported receipt"));
     let _ = verify_packet_offline(dir.path());
 }
 

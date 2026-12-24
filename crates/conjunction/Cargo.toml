@@ -1,0 +1,15 @@
+[package]
+name = "chivyxgurad-conjunction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Conservative 3-stage conjunction screening sieve and TCA refinement engine"
+
+[dependencies]
+chivyxgurad-space-data.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -13,11 +13,13 @@ use chivyxgurad_verifier::{CheckStatus, VerificationReport};
 
 use crate::json_mini::{EventPageData, MldsaResourceReport};
 
-/// The eight Phase 4 Studio screens.
+/// The nine Studio workspace screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Screen {
     /// Workspace summary: network, contract ID, active algorithms, release history, verification.
     Overview,
+    /// Target and WASM context from local contract evidence.
+    Explorer,
     /// Static WASM interface compatibility and deterministic behavioral comparison.
     Comparison,
     /// Scenario failures, regressions, skipped checks, and static interface incompatibilities.
@@ -36,8 +38,9 @@ pub(crate) enum Screen {
 
 impl Screen {
     /// Ordered navigation list matching the workspace information architecture.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Overview,
+        Self::Explorer,
         Self::Comparison,
         Self::Findings,
         Self::Quantum,
@@ -50,21 +53,22 @@ impl Screen {
     /// Short sidebar navigation label.
     pub(crate) const fn nav_label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Comparison => "Contract comparison",
-            Self::Findings => "Security & regression",
-            Self::Quantum => "Quantum security",
-            Self::Release => "Release management",
-            Self::Policy => "Policy & authorization",
-            Self::Verification => "Evidence verification",
-            Self::History => "Testnet history",
+            Self::Overview => "Command Center",
+            Self::Explorer => "Smart Contract Explorer",
+            Self::Comparison => "Contract Intelligence",
+            Self::Findings => "Regression Findings",
+            Self::Quantum => "Quantum Security",
+            Self::Release => "Release Management",
+            Self::Policy => "Policy & Authorization",
+            Self::Verification => "Evidence Explorer",
+            Self::History => "Transaction Explorer",
         }
     }
 
     /// Navigation group heading for sidebar organization.
     pub(crate) const fn group(self) -> &'static str {
         match self {
-            Self::Overview => "Workspace",
+            Self::Overview | Self::Explorer => "Workspace",
             Self::Comparison | Self::Findings | Self::Quantum => "Analysis",
             Self::Release | Self::Policy | Self::Verification | Self::History => {
                 "Governance & Proof"
@@ -75,14 +79,15 @@ impl Screen {
     /// Full page title rendered in the screen header.
     pub(crate) const fn title(self) -> &'static str {
         match self {
-            Self::Overview => "Workspace overview",
-            Self::Comparison => "Contract comparison",
-            Self::Findings => "Security and regression findings",
-            Self::Quantum => "Quantum security center",
-            Self::Release => "Release management",
-            Self::Policy => "Policy and authorization",
-            Self::Verification => "Evidence verification",
-            Self::History => "Testnet transaction history",
+            Self::Overview => "Command Center",
+            Self::Explorer => "Smart Contract Explorer",
+            Self::Comparison => "Contract Intelligence",
+            Self::Findings => "Regression Findings",
+            Self::Quantum => "Quantum Security Center",
+            Self::Release => "Release Management",
+            Self::Policy => "Policy & Authorization",
+            Self::Verification => "Evidence Explorer",
+            Self::History => "Transaction Explorer",
         }
     }
 
@@ -90,7 +95,10 @@ impl Screen {
     pub(crate) const fn subtitle(self) -> &'static str {
         match self {
             Self::Overview => {
-                "Read-only release posture, active signer configuration, and observed verification evidence."
+                "Review the current release, its evidence, and what still needs confirmation."
+            }
+            Self::Explorer => {
+                "Inspect the contract, policy snapshot, and WASM interface in your loaded evidence."
             }
             Self::Comparison => {
                 "Static WASM interface compatibility and deterministic behavioral comparison."
@@ -114,6 +122,26 @@ impl Screen {
                 "Indexed finalized contract events, stored execution receipts, and transaction reconciliation."
             }
         }
+    }
+
+    /// Tests whether every word in the palette query matches this page's navigation metadata.
+    pub(crate) fn matches_query(self, query: &str) -> bool {
+        let aliases = match self {
+            Self::Overview => "overview home pipeline",
+            Self::Explorer => "contract target wasm abi inventory",
+            Self::Comparison => "diff tests baseline candidate",
+            Self::Findings => "failures regressions scenarios",
+            Self::Quantum => "post quantum pq mldsa ed25519",
+            Self::Release => "manifest upgrade approvals",
+            Self::Policy => "keys roles epoch authorization",
+            Self::Verification => "verify signature digest packet",
+            Self::History => "tx events ledger receipts history",
+        };
+        let searchable = format!("{} {} {aliases}", self.title(), self.nav_label()).to_lowercase();
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| searchable.contains(word))
     }
 }
 
@@ -163,6 +191,10 @@ pub(crate) enum StudioStatus {
     Rejected,
     /// On-chain execution recorded or confirmed, without full independent live verification.
     Executed,
+    /// Receipt imported without a matching, locally checked release packet.
+    ImportedReceipt,
+    /// Indexed event imported without independent release reconciliation.
+    IndexedEvent,
     /// Independent verifier confirmed all seven checks including live ledger outcome.
     Verified,
     /// Missing required packet files, unsupported policy, or partial evidence.
@@ -175,7 +207,7 @@ pub(crate) enum StudioStatus {
 
 impl StudioStatus {
     /// Ordered lifecycle states for display in the Release Management state matrix.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Draft,
         Self::TestsFailed,
         Self::AwaitingApprovals,
@@ -184,6 +216,8 @@ impl StudioStatus {
         Self::Pending,
         Self::Rejected,
         Self::Executed,
+        Self::ImportedReceipt,
+        Self::IndexedEvent,
         Self::Verified,
         Self::Incomplete,
         Self::Superseded,
@@ -200,7 +234,9 @@ impl StudioStatus {
             Self::Submitted => "Submitted",
             Self::Pending => "Pending",
             Self::Rejected => "Rejected",
-            Self::Executed => "Executed",
+            Self::Executed => "Receipt recorded",
+            Self::ImportedReceipt => "Imported receipt — unverified",
+            Self::IndexedEvent => "Indexed event",
             Self::Verified => "Verified",
             Self::Incomplete => "Incomplete",
             Self::Superseded => "Superseded",
@@ -211,13 +247,18 @@ impl StudioStatus {
     /// Semantic CSS tone for this status.
     pub(crate) const fn tone(self) -> StatusTone {
         match self {
-            Self::Verified | Self::Executed => StatusTone::Success,
+            Self::Verified => StatusTone::Success,
             Self::Ready => StatusTone::Accent,
             Self::Draft | Self::AwaitingApprovals | Self::Submitted | Self::Pending => {
                 StatusTone::Warn
             }
             Self::Rejected | Self::TestsFailed => StatusTone::Danger,
-            Self::Incomplete | Self::Superseded | Self::Unavailable => StatusTone::Neutral,
+            Self::Incomplete
+            | Self::Superseded
+            | Self::Unavailable
+            | Self::Executed
+            | Self::ImportedReceipt
+            | Self::IndexedEvent => StatusTone::Neutral,
         }
     }
 
@@ -225,7 +266,7 @@ impl StudioStatus {
     pub(crate) const fn explanation(self) -> &'static str {
         match self {
             Self::Draft => {
-                "Manifest and passing local comparison exist, but neither hybrid signature is attached."
+                "No signed release has been established. A passing local comparison alone cannot authorize an upgrade."
             }
             Self::TestsFailed => {
                 "Differential test suite reported failing or incomplete scenarios; release is blocked."
@@ -234,7 +275,7 @@ impl StudioStatus {
                 "One hybrid signature is valid; the second independent Ed25519 or ML-DSA-65 signature is still missing."
             }
             Self::Ready => {
-                "Offline artifact digests, differential verdict, hybrid signatures, and policy bindings pass. Not yet executed on-chain."
+                "Offline artifact, differential test, signature, and policy checks pass. On-chain execution is not confirmed here."
             }
             Self::Submitted => {
                 "A transaction hash was recorded locally, but final ledger outcome has not been reconciled."
@@ -243,11 +284,15 @@ impl StudioStatus {
                 "Submission or ledger confirmation is pending final settlement; do not treat as executed."
             }
             Self::Rejected => {
-                "Fail-closed rejection due to invalid signature, tampered artifact, policy mismatch, or failed transaction."
+                "Evidence could not be loaded or did not pass validation. Check the details before relying on this release."
             }
             Self::Executed => {
-                "Execution receipt matches the manifest, but live RPC TxOutcome verification was not run in Studio."
+                "The stored receipt matches the manifest. Studio did not verify the live transaction or executable."
             }
+            Self::ImportedReceipt => {
+                "This local receipt has not been reconciled with a verified release."
+            }
+            Self::IndexedEvent => "This imported event does not establish release execution.",
             Self::Verified => {
                 "All seven independent verification checks passed, including live finalized transaction and observed executable."
             }
@@ -288,7 +333,10 @@ pub(crate) enum SubmissionJournal {
     /// Recorded transaction hash marked `FAILED`.
     Failed { tx_hash: String },
     /// Empty, truncated, or unparseable journal requiring manual reconciliation.
-    Malformed { raw_preview: String },
+    Malformed {
+        /// Bounded, printable preview of the local journal bytes.
+        raw_preview: String,
+    },
 }
 
 /// Presence classification for a canonical packet file.
@@ -475,6 +523,39 @@ pub(crate) struct LoadedWorkspace {
 }
 
 impl LoadedWorkspace {
+    /// Returns the decoded manifest view without making any claim about approvals or finality.
+    pub(crate) fn manifest(&self) -> Option<&chivyxgurad_evidence::ManifestView> {
+        self.verification.as_ref()?.manifest.as_ref()
+    }
+
+    /// Compact workspace network label derived from local evidence rather than connectivity.
+    pub(crate) fn network_context(&self) -> String {
+        if let Some(m) = self.manifest() {
+            return network_name_from_id(&m.network_id).to_owned();
+        }
+        if let Some(policy) = self.active_policy() {
+            return format!(
+                "{} · policy snapshot",
+                network_name_from_id(&policy.network_id)
+            );
+        }
+        if let Some(receipt) = self.active_receipt() {
+            return format!(
+                "{} · imported receipt",
+                network_name_from_id(&receipt.network_id)
+            );
+        }
+        let mut networks = self.event_pages.iter().map(|page| page.network.as_str());
+        if let Some(network) = networks.next() {
+            return if networks.all(|other| other.eq_ignore_ascii_case(network)) {
+                format!("{} · indexed", canonical_network_label(network))
+            } else {
+                "Multiple networks · indexed".to_owned()
+            };
+        }
+        "No network in evidence".to_owned()
+    }
+
     /// Derives the honest top-level [`StudioStatus`] across all loaded evidence.
     pub(crate) fn overall_status(&self) -> StudioStatus {
         if !self.errors.is_empty() && self.verification.is_none() && self.diff_report.is_none() {
@@ -510,8 +591,8 @@ impl LoadedWorkspace {
                 StudioStatus::TestsFailed
             };
         }
-        if let Some(receipt) = self.active_receipt() {
-            return StudioStatus::from_release_status(receipt.status);
+        if self.active_receipt().is_some() {
+            return StudioStatus::ImportedReceipt;
         }
         if self.interface_report.is_some()
             || !self.event_pages.is_empty()
@@ -541,9 +622,51 @@ impl LoadedWorkspace {
 
     /// Returns the active [`DiffReport`] from either the loaded packet or standalone report file.
     pub(crate) fn active_diff_report(&self) -> Option<&DiffReport> {
-        self.diff_report
+        self.packet
             .as_ref()
-            .or_else(|| self.packet.as_ref().and_then(|p| p.report.as_ref()))
+            .and_then(|p| p.report.as_ref())
+            .or(self.diff_report.as_ref())
+    }
+
+    /// Returns an interface report only when it belongs to the comparison or stands alone.
+    pub(crate) fn active_interface_report(&self) -> Option<&InterfaceReport> {
+        let report = self.interface_report.as_ref()?;
+        if let Some(manifest) = self.verification.as_ref().and_then(|v| v.manifest.as_ref()) {
+            return (report.baseline_sha256 == manifest.expected_prev_wasm_hash
+                && report.candidate_sha256 == manifest.new_wasm_hash)
+                .then_some(report);
+        }
+        if self.packet_dir.is_some() {
+            return None;
+        }
+        if let Some(diff) = self.active_diff_report() {
+            return (report.baseline_sha256 == diff.baseline_wasm_hash
+                && report.candidate_sha256 == diff.candidate_wasm_hash)
+                .then_some(report);
+        }
+        Some(report)
+    }
+
+    /// Checks whether an event page can be shown alongside the active release.
+    pub(crate) fn event_page_in_scope(&self, page: &EventPageData) -> bool {
+        let scope = self
+            .verification
+            .as_ref()
+            .and_then(|v| v.manifest.as_ref())
+            .map(|m| (&m.network_id, &m.target_contract_id))
+            .or_else(|| {
+                self.active_policy()
+                    .map(|p| (&p.network_id, &p.target_contract_id))
+            });
+        match scope {
+            Some((network, target)) => {
+                let name = network_name_from_id(network);
+                name != "Unknown network"
+                    && page.network.eq_ignore_ascii_case(name)
+                    && page.contract_id == stellar_strkey::Contract(*target).to_string().as_str()
+            }
+            None => self.packet_dir.is_none() && self.active_receipt().is_none(),
+        }
     }
 
     /// Returns the active [`BuildInfo`] from the loaded packet, if present.
@@ -580,7 +703,11 @@ impl LoadedWorkspace {
                 network_name_from_id(&receipt.network_id)
             );
         }
-        if let Some(page) = self.event_pages.first() {
+        if let Some(page) = self
+            .event_pages
+            .iter()
+            .find(|page| self.event_page_in_scope(page))
+        {
             return page.network.clone();
         }
         "Unavailable".to_owned()
@@ -663,6 +790,18 @@ impl LoadedWorkspace {
     }
 }
 
+fn canonical_network_label(network: &str) -> &'static str {
+    if network.eq_ignore_ascii_case("testnet") {
+        "Testnet"
+    } else if network.eq_ignore_ascii_case("futurenet") {
+        "Futurenet"
+    } else if network.eq_ignore_ascii_case("standalone") {
+        "Standalone"
+    } else {
+        "Unknown network"
+    }
+}
+
 /// Maps known Stellar non-mainnet `network_id` hashes to readable names.
 pub(crate) fn network_name_from_id(network_id: &[u8; 32]) -> &'static str {
     // Precomputed SHA-256 of the three supported passphrases is checked via known constants:
@@ -727,10 +866,20 @@ pub(crate) fn format_role(role: SignerRole) -> &'static str {
     }
 }
 
+/// Returns whether a human-readable network label names Stellar Testnet.
+fn is_testnet_label(network_label: &str) -> bool {
+    let trimmed = network_label.trim();
+    trimmed.eq_ignore_ascii_case("testnet")
+        || trimmed.get(..7).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("testnet")
+                && matches!(trimmed.as_bytes().get(7), Some(b' ' | b'('))
+        })
+}
+
 /// Builds a Stellar Expert Testnet transaction URL when `tx_hash` is valid 64-hex and network is Testnet.
 pub(crate) fn testnet_tx_url(network_label: &str, tx_hash: &str) -> Option<String> {
     let trimmed = tx_hash.trim();
-    if !network_label.to_ascii_lowercase().contains("testnet") {
+    if !is_testnet_label(network_label) {
         return None;
     }
     let decoded = hex::decode(trimmed).ok()?;
@@ -740,5 +889,18 @@ pub(crate) fn testnet_tx_url(network_label: &str, tx_hash: &str) -> Option<Strin
     Some(format!(
         "https://stellar.expert/explorer/testnet/tx/{}",
         hex::encode(decoded)
+    ))
+}
+
+/// Builds a Stellar Expert Testnet contract URL for a valid `C...` StrKey.
+pub(crate) fn testnet_contract_url(network_label: &str, contract: &str) -> Option<String> {
+    let trimmed = contract.trim();
+    if !is_testnet_label(network_label) {
+        return None;
+    }
+    let parsed = stellar_strkey::Contract::from_string(trimmed).ok()?;
+    Some(format!(
+        "https://stellar.expert/explorer/testnet/contract/{}",
+        stellar_strkey::Contract(parsed.0)
     ))
 }

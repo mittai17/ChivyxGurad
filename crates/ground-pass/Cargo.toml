@@ -1,0 +1,17 @@
+[package]
+name = "chivyxgurad-ground-pass"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SGP4 pass window geometry and space-weather-assisted ground-station pass records"
+
+[dependencies]
+chivyxgurad-space-data.workspace = true
+chivyxgurad-space-weather.workspace = true
+mako-sgp4.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

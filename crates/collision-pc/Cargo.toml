@@ -1,0 +1,15 @@
+[package]
+name = "chivyxgurad-collision-pc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Foster 2D-Pc, Chan 1997 series, and PcMax surrogate collision probability methods"
+
+[dependencies]
+chivyxgurad-space-data.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

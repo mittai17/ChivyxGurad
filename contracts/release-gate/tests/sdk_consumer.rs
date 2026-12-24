@@ -15,7 +15,7 @@ use chivyxgurad_protocol::{
 };
 use chivyxgurad_release_gate::{ReleaseGateContract, ReleaseGateContractClient};
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey, signature::Signer as _};
+use ml_dsa::{Keypair as _, MlDsa65, SigningKey as MlSigningKey};
 use soroban_sdk::{
     Address, Bytes, BytesN, Env, Symbol, contract, contractclient, contractimpl,
     testutils::EnvTestConfig,

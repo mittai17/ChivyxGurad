@@ -156,7 +156,7 @@ pub(super) fn prepare(
         .map(|path| load_build_info(path, &candidate))
         .transpose()?;
     let policy = live.policy()?;
-    let baseline = ledger::Scope::fetch_wasm(Digest32(policy.current_wasm_hash))?;
+    let baseline = live.fetch_wasm(Digest32(policy.current_wasm_hash))?;
     ensure!(
         contract_version(&baseline)? == policy.current_version,
         "deployed version and policy disagree"
@@ -215,7 +215,7 @@ pub(super) fn sign(dir: &Path, key: &Path, digest: &str, live: &ledger::Scope) -
     );
     // Re-run the suite independently instead of trusting a supplied PASS field.
     live.check_current(&packet)?;
-    let baseline = ledger::Scope::fetch_wasm(packet.manifest.expected_prev_wasm_hash)?;
+    let baseline = live.fetch_wasm(packet.manifest.expected_prev_wasm_hash)?;
     let candidate = packet
         .candidate_wasm
         .as_deref()

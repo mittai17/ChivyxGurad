@@ -17,6 +17,7 @@ chivyxgurad-verifier.workspace = true
 dioxus = { workspace = true, features = ["ssr"] }
 anyhow.workspace = true
 hex.workspace = true
+stellar-strkey.workspace = true
 
 [lints]
 workspace = true
