@@ -1,66 +1,107 @@
-# ChivyxGurad
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
-  <img src="docs/brand/logo-light.svg" width="320" alt="ChivyxGurad Registration Cut logo">
+  <img src="docs/brand/logo-light.svg" width="360" alt="ChivyxGurad — Registration Cut">
 </picture>
+
+# ChivyxGurad
 
 **Test the upgrade. Approve the exact bytes. Verify what landed.**
 
-ChivyxGurad is a Rust release tool for Stellar Soroban maintainers and reviewers. It compares the installed executable with an upgrade candidate and binds the exact WASM and test report to one contract, policy epoch, sequence, and expiry. The guarded counter requires both Ed25519 and ML-DSA-65 approvals over the same 340-byte manifest.
+Release assurance for Stellar Soroban smart contracts — differential testing, hybrid Ed25519 + ML-DSA-65 approvals, and independent verification from reviewed source to the installed executable.
 
-[Run the local demo](#how-to-run) · [Download v0.1.0](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0) · [Inspect the Testnet upgrade](#verified-testnet-release) · [Hosted v0.1.0 checks](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691)
+[![P0 release checks](https://github.com/mittai17/ChivyxGurad/actions/workflows/p0.yml/badge.svg?branch=main)](https://github.com/mittai17/ChivyxGurad/actions/workflows/p0.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
+[![Rust 1.99.1](https://img.shields.io/badge/rust-1.99.1-orange?style=flat-square)](rust-toolchain.toml)
+[![Stellar Testnet · Protocol 30](https://img.shields.io/badge/Stellar-Testnet%20%C2%B7%20Protocol%2030-6f42c1?style=flat-square)](docs/testnet.md)
+[![Status: experimental prototype](https://img.shields.io/badge/status-experimental%20prototype-ffb000?style=flat-square)](#status--limitations)
 
-![Native Dioxus Studio Command Center showing offline signature outcomes, recorded receipt and a pending live check](docs/images/studio-command-center.png)
+[Quick start](#quickstart) · [Key features](#key-features) · [Architecture](#architecture) · [Testnet evidence](#verified-testnet-evidence) · [CLI](#cli-at-a-glance) · [Studio](#studio) · [Security](#security-model) · [Docs](#documentation)
 
-*Native Studio development capture, cropped to remove the local path. An imported receipt is not fresh ledger verification.*
+</div>
 
-## Why this exists
+![ChivyxGurad Studio Command Center showing offline signature outcomes, recorded receipt and a pending live check](docs/images/studio-command-center.png)
 
-A contract can keep its address and stored state while its code changes. A passing test run alone does not tell reviewers whether the artifact that passed is the artifact that landed. ChivyxGurad connects the test report, the exact artifact, a contract-enforced approval, and the resulting receipt.
+<p align="center"><sub>Native Dioxus Studio Command Center, cropped to remove the local path. Imported receipts are shown as recorded evidence, not live ledger verification.</sub></p>
 
-Stellar Protocol 30 matters because Soroban can verify ML-DSA-65 natively alongside Ed25519. The demo requires both signatures at upgrade time. These are separate release keys, not a claim that the demo had two independent operators. The outer Stellar transaction still uses standard account authorization.
+## Overview
 
-## Verified Testnet release
+A Soroban contract can keep its address and stored state while its executable changes. A passing test run does not prove that the tested artifact is the artifact that landed. ChivyxGurad links the **exact candidate WASM**, its **differential test report**, a **contract-enforced hybrid approval**, and the resulting **on-chain receipt** into one independently verifiable release.
+
+It is built for Soroban maintainers, security reviewers, and protocol teams preparing post-quantum contract governance on Stellar Protocol 30 (CAP-87), where Soroban verifies Ed25519 and ML-DSA-65 natively.
+
+> [!IMPORTANT]
+> ChivyxGurad is an unaudited, Testnet-only experimental prototype for the guarded-counter contract ABI. The release gate requires both Ed25519 and ML-DSA-65 approvals at the contract level; outer Stellar account transaction authorization remains separate. Never supply a secret key or seed phrase as a command-line argument.
+
+## Key features
+
+- **Hybrid post-quantum approval gate** — Ed25519 **and** ML-DSA-65 signatures over the same canonical 340-byte `ReleaseManifestV1`, verified on-chain with Soroban's native `ed25519_verify` and `ml_dsa_65_verify`.
+- **Exact-artifact binding** — the signed manifest commits to the previous and candidate WASM hashes, report hash, optional build commitment, target and network IDs, policy epoch, release sequence, and expiry ledger.
+- **Differential + static assurance** — real Soroban WASM execution against persisted state for nine guarded-counter scenarios, plus non-executing `interface` checks over exports, `contractenvmetav0`, `contractspecv0`, and host imports.
+- **Fail-closed live workflow** — two-step simulate/sign/broadcast flow, transaction journals before broadcast, finality polling, exact installed-WASM equality checks, and resume-from-journal recovery.
+- **Independent seven-check verifier** — recomputes digests, verifies both signatures and policy binding, and reports `is_verified: true` only after live ledger reconciliation of transaction, receipt, event, policy, and active executable.
+- **Read-only evidence surfaces** — a nine-area native Studio desktop/HTML console, a Ratatui terminal dashboard, and portable `export` / `import` packets for air-gapped review.
+- **Honest evidence labels** — imported receipts are labeled unverified, pending submissions never report success, and stored policy snapshots are not presented as current chain state.
+
+## Verified Testnet evidence
 
 | Evidence | Observed result |
 | --- | --- |
-| [Guarded counter](https://stellar.expert/explorer/testnet/contract/CAYFFCT5QEI45UGEQLXPITCI232GSC3HPQFV7V57LM4JXSAINQ6B4NB3) | Stellar Testnet, Protocol 30 |
-| [V1 → corrected V2 transaction](https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12) | Succeeded at ledger `6405595`; counter stayed `2` |
-| [Completed packet and replay](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) | Separate import and live verification passed all seven checks using only public information |
+| [Guarded-counter contract](https://stellar.expert/explorer/testnet/contract/CAYFFCT5QEI45UGEQLXPITCI232GSC3HPQFV7V57LM4JXSAINQ6B4NB3) | Stellar Testnet, Protocol 30 |
+| [V1 → corrected V2 upgrade](https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12) | Succeeded at ledger `6405595`; persisted counter stayed `2` |
+| [Published release packet](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) | Offline verify: `Executed`, `is_verified: false`, exit `5` — a stored receipt is not current ledger proof |
+| Independent read-only replay | `Verified`, `is_verified: true`, all seven checks passed using only public information |
+| Negative cases | Classical-only approval and replay were rejected in simulation; a modified candidate byte was rejected offline. None was broadcast. |
 
-Classical-only approval and replay were rejected in simulation. A modified candidate byte was rejected offline. None of those negative cases was broadcast. See the [run log](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay) for the difference between captured evidence and a new live check.
+See the [Testnet record](docs/testnet.md) and [completed-packet replay](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay) for transaction hashes, ledger numbers, RPC scope, and the distinction between simulations and confirmed transactions.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  A["Current and candidate WASMs"] --> B["Rust runner: comparison and report"]
-  B --> C["Canonical release manifest"]
-  D["Ed25519 approval"] --> E["Soroban: require both signatures"]
+  A["Current and candidate WASMs"] --> B["Rust runner: differential report"]
+  B --> C["Canonical 340-byte release manifest"]
+  D["Ed25519 approval"] --> E["Soroban gate: require both signatures"]
   F["ML-DSA-65 approval"] --> E
   C --> E
   E --> G["Executable update and receipt"]
   C --> H["Independent CLI verifier"]
   G --> H
-  H --> I["Verification result"]
+  H --> I["7-check verification result"]
 ```
 
-The [architecture guide](docs/architecture.md) maps the workspace crates. [Studio](#studio) and the [terminal dashboard](#shell-completions-and-read-only-terminal-dashboard) are read-only interfaces to supplied evidence.
+| Layer | Crates / contracts | Responsibility |
+| --- | --- | --- |
+| Protocol | `crates/protocol` | Canonical `ReleaseManifestV1`, domain tags, key IDs, golden vectors; `no_std` |
+| Cryptography | `crates/crypto` | Ed25519 + ML-DSA-65 key generation, signing, verification, `zeroize` key containers |
+| Evidence & runner | `crates/evidence`, `crates/runner` | Bounded packet I/O, differential execution, static interface inspection |
+| Stellar adapter | `crates/stellar` | Testnet RPC, simulation, submission journals, finality polling, event indexing |
+| Verification | `crates/verifier` | Independent offline checks and live ledger reconciliation |
+| Contracts | `contracts/guard-interface`, `contracts/demo-target`, `contracts/release-gate` | `no_std` policy, hybrid signature enforcement, guarded upgrade and standalone gate |
+| Applications | `apps/cli`, `apps/studio` | CLI/TUI reviewer tools and native Dioxus read-only evidence console |
 
-This is an unaudited experimental prototype for Stellar Testnet only. Review [security boundaries](SECURITY.md), [limitations](docs/limitations.md) and the [threat model](docs/threat-model.md) before using it. Live operations require an **owned, initialized contract**, a Stellar CLI identity, and interactive approval. Never supply a secret key or seed phrase as a command-line argument.
+Read the [architecture guide](docs/architecture.md), [interfaces](docs/interfaces.md), and [wire format](docs/protocol.md) for the full design.
 
-## How to run
+## Quickstart
 
-ChivyxGurad is for Soroban maintainers and reviewers who need to compare upgrade candidates and inspect release approvals. Start with the [local fixture demo](docs/submission/demo-storyboard.md#local-recording-commands) to see a rejected regression and a passing comparison without an account, keys, or Testnet writes.
-
-Install [rustup](https://rustup.rs/) and [Stellar CLI](https://developers.stellar.org/docs/tools/cli) 30.1.0 with its default features. Build from the repository root. `rust-toolchain.toml` pins the Rust toolchain and WASM targets. On Ubuntu 24.04 the desktop build needs the packages listed in [CI](.github/workflows/p0.yml).
+**Prerequisites:** [rustup](https://rustup.rs/) and [Stellar CLI](https://developers.stellar.org/docs/tools/cli) 30.1.0 with default features. `rust-toolchain.toml` pins Rust and the WASM targets. On Ubuntu 24.04, install the desktop build packages listed in [CI](.github/workflows/p0.yml).
 
 ```sh
+git clone https://github.com/mittai17/ChivyxGurad.git
+cd ChivyxGurad
 bash scripts/local-demo.sh
 ```
 
-The script prints its artifact directory and a command to open the corrected comparison in Studio. First-time builds may download dependencies. To build or start each tool separately:
+The one-command local demo needs **no account, keys, or Testnet writes**. It builds the real Soroban fixtures and demonstrates:
+
+- **Buggy V2** — increments by two instead of one; fails five of nine scenarios and returns exit `3`.
+- **Corrected V2** — passes all nine scenarios and returns exit `0`.
+- **Static interface check** — reports `COMPATIBLE` separately from behavioral results.
+
+The script prints its artifact directory and a command to open the corrected comparison in Studio. First-time builds may download dependencies. No transaction is signed or broadcast.
+
+To build or start each tool separately:
 
 ```sh
 cargo build --locked -p chivyxgurad-cli
@@ -68,127 +109,33 @@ stellar contract build --locked
 cargo run --locked -p chivyxgurad-studio
 ```
 
-The CLI is `target/debug/chivyxgurad`; examples below alias it as `cli=target/debug/chivyxgurad`. Add `--json` for compact JSON output.
+The debug CLI is `target/debug/chivyxgurad`; examples below alias it as `cli=target/debug/chivyxgurad`. Add `--json` for compact machine-readable output.
 
-`compare` runs nine guarded-counter scenarios on two supplied WASM files, including upgrades from empty and populated legacy counter state. It writes a report; it does not execute a live release.
+## CLI at a glance
 
-```sh
-"$cli" compare --from v1.wasm --to v2.wasm --out report.json
-```
+| Command | What it does |
+| --- | --- |
+| `compare --from v1.wasm --to v2.wasm --out report.json` | Runs nine differential scenarios; returns `3` on regression and still writes the report. Scoped to the guarded-counter ABI. |
+| `interface --from v1.wasm --to v2.wasm --out interface-report.json` | Static WASM metadata, export/spec and import compatibility check; never executes either binary. |
+| `init` / `release prepare` | Snapshots live policy, verifies the deployed executable, runs tests and writes an unsigned release packet. |
+| `release sign` / `verify --packet` | Each signer independently checks the manifest and adds one signature; offline verification checks evidence without claiming live ledger state. |
+| `release upload` / `release execute` | Install the exact approved WASM and execute the guarded upgrade through journaled, interactively confirmed transactions. |
+| `verify --packet --tx TX` | Read-only live reconciliation of transaction, receipt, event, policy and active executable. |
+| `release export` / `release import` | Portable signed evidence packets for independent review. |
+| `inventory`, `index-events`, `status`, `keys generate`, `completions` | Local inventory, confirmed event paging, status, disposable key generation and five-shell completion scripts. |
 
-A regression returns exit code `3` and still writes `report.json`. The built-in suite expects the guarded-counter contract interface (`version`, `counter`, `policy`, `release_receipt`, `increment`, `approve_and_execute`). It is not a generic test suite for arbitrary Soroban ABIs.
+**Exit codes:** `0` acceptable/completed · `2` invalid input or local precondition failure · `3` failed comparison, rejected simulation/result, or unsupported operation · `4` Stellar CLI/RPC adapter failure · `5` incomplete evidence, pending/unconfirmed transaction, or draft/awaiting approvals. Always inspect `status` and `is_verified`: offline verification returning `0` means `Ready`, not ledger-verified.
 
-`interface` is a read-only static check of two WASM binaries. It validates both modules, compares Soroban protocol metadata, exports and `contractspecv0` function signatures, and writes `interface-report.json` without executing either binary.
+## Review the published packet without keys
 
-```sh
-"$cli" interface --from v1.wasm --to v2.wasm --out interface-report.json
-```
-
-A compatible interface returns `0`; a removed or changed export/function signature or a declared protocol mismatch returns `3`; and missing metadata, changed type/event declarations, new or changed host imports, or changed pre-release metadata return `5` when no known incompatibility takes precedence. All three write the report. Invalid or oversized WASM inputs fail with `2`. `COMPATIBLE` covers only the inspected static interface, not behavioral correctness or upgrade safety.
-
-Exit codes: `0` completed and acceptable, `2` invalid input or local precondition failure, `3` failed comparison, unsupported simulation or rejected/failed result, `4` Stellar CLI/RPC adapter failure, `5` incomplete evidence, pending transaction, unconfirmed execution, or draft/awaiting approvals. Always inspect `status` and `is_verified` in JSON output; `0` on offline verification means `Ready`, not ledger-verified.
-
-## Testnet release workflow
-
-These steps use an existing owned contract that is already deployed and initialized with the intended pinned keys. Deployment, initialization and contract ownership are separate operations; ChivyxGurad does not deploy or initialize contracts. `release prepare` requires a live installed executable and policy, so the built-in guard fixture must first have been deployed and initialized.
-
-Set the owned Testnet contract ID and the local Stellar CLI identity name:
-
-```sh
-TARGET=C...owned-contract-id
-SOURCE=your-stellar-cli-identity
-EXPIRY=1234567   # reviewed future Testnet ledger sequence
-scope=(--network testnet --target "$TARGET" --source "$SOURCE")
-```
-
-Live release commands default to the SDF Testnet RPC. If that endpoint is unavailable, explicitly select the [documented Tatum public Testnet RPC](https://developers.stellar.org/docs/data/apis/rpc/providers) with `scope+=(--rpc-provider tatum)`. Verify the network and protocol first. The alternate path spaces requests; run only one live command at a time, respect provider rate limits, and reconcile any submission hash before retrying. Offline commands do not use this option.
-
-Generate disposable signing keys in a private directory outside Git. Key files are written with mode `0600`; public keys and key IDs are printed for the contract's `initialize` call and policy.
-
-```sh
-keys=$(mktemp -d)
-"$cli" keys generate --algorithm ed25519 --out "$keys"
-"$cli" keys generate --algorithm ml-dsa-65 --out "$keys"
-```
-
-### 1. Snapshot live policy and prepare
-
-`init` reads the contract's public policy, checks that the gate and target IDs match, and verifies the deployed executable hash matches the policy. It writes `policy-public.json` for review.
-
-```sh
-"$cli" init "${scope[@]}" --out policy-public.json
-```
-
-`release prepare` fetches the deployed WASM by its content hash, verifies its SHA-256 and version match the live policy, runs the differential suite against the supplied candidate, and writes an unsigned packet. It fails closed if the deployed policy, version, expiry or candidate integrity checks disagree. If comparison fails, it writes only `report.json` and returns `3`.
-
-```sh
-"$cli" release prepare "${scope[@]}" \
-  --candidate v2.wasm --expires-at-ledger "$EXPIRY" --out release-packet
-```
-
-The JSON result includes `manifest_sha256`. Review the packet (`manifest.json`, `manifest.bin`, `report.json`, `policy-public.json`, `candidate.wasm`) and confirm the signer keys, roles, target/network IDs, expiry ledger, sequence and candidate digest.
-
-If your build pipeline already produces a `build-info.json` in the [documented format](docs/interfaces.md), pass `--build-info path/to/build-info.json` to `release prepare`. The CLI checks the candidate digest and commits to the canonical JSON. This binds the metadata to the signed release; it does not independently attest who built the artifact.
-
-### 2. Independent signing
-
-Each signer runs `release sign` with their own key. The command checks the supplied `manifest_sha256` against the reviewed manifest, independently replays the differential suite and verifies the live policy and executable before adding one signature. It refuses keys not authorized by the manifest.
-
-```sh
-"$cli" release sign "${scope[@]}" --packet release-packet \
-  --key "$keys/classical.key" --manifest-sha256 "$DIGEST"
-"$cli" release sign "${scope[@]}" --packet release-packet \
-  --key "$keys/pq.key" --manifest-sha256 "$DIGEST"
-```
-
-Check the packet offline. `verify` returns `0` only for `Ready` and meaningful evidence, not for a draft or pending submission. `is_verified` remains `false` until live reconciliation includes a confirmed transaction and matching active executable.
-
-```sh
-"$cli" verify --packet release-packet
-```
-
-### 3. Install the approved WASM
-
-`release upload` installs the exact approved candidate bytes only after the packet is `Ready` and the live policy and executable still match. It uses `stellar contract upload --optimize=false` through a two-step flow: build an unsigned envelope, simulate it, sign it with the configured Stellar identity, compute and journal the transaction hash in `release-packet/upload.txt`, then send it. It requires a TTY and typing the exact `TARGET` before broadcast.
-
-If the exact content hash is already installed and there is no upload journal, the command fetches and compares the installed bytes and reports `already_installed: true` without prompting or submitting. Simulation failure returns `3` with details and does not broadcast.
-
-```sh
-"$cli" release upload "${scope[@]}" --packet release-packet
-```
-
-The command polls the transaction to finality, rejects a failed transaction, then fetches the installed WASM by content hash and requires exact equality with `candidate.wasm`. A pending or unconfirmed transaction returns `5`; preserve `upload.txt` and retry the command to resume polling instead of rebroadcasting.
-
-### 4. Execute the guarded upgrade
-
-After the approved WASM is installed, `release execute` verifies the packet, live policy and current executable, simulates `approve_and_execute`, and requires interactive confirmation of the exact target. It journals the transaction hash in `release-packet/submission.txt` before broadcast and refuses to overwrite an existing journal. The command builds, simulates, signs, hashes and sends the transaction without a `stellar contract invoke` broadcast shortcut, then polls for finality.
-
-```sh
-"$cli" release execute "${scope[@]}" --packet release-packet
-```
-
-On confirmed success it checks the on-chain release receipt, policy transition, release event and active executable, writes `receipt.json`, and reports verification. A failed transaction returns `3`; a pending or unconfirmed transaction returns `5`. Preserve the journal and reconcile before retrying.
-
-### 5. Live verification and recovery
-
-To reconcile a submitted transaction independently, pass the transaction hash with the packet and scope:
-
-```sh
-"$cli" verify "${scope[@]}" --packet release-packet --tx "$TX"
-```
-
-Live verification does not submit transactions: it polls the transaction, checks the receipt, policy, matching release event, expiry ledger and active executable, and requires `is_verified: true`. It never treats an acknowledgment or pending RPC status as final. If the original command stopped after submission without writing a receipt, reconcile the journaled hash with `--receipt-out release-packet/receipt.json` to write a new local receipt after those checks pass. This does not overwrite an existing file. Offline verification with only `--packet` checks signatures, digests, report, policy binding and local journal state but cannot confirm current ledger height or active executable.
-
-### Review the published Testnet release without keys
-
-Download the [v0.1.0 evidence ZIP](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) and [SHA256SUMS](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/SHA256SUMS). In the download directory, check and unpack the archive:
+Download the [v0.1.0 evidence ZIP](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/ChivyxGurad-v0.1.0-Testnet-evidence.zip) and [SHA256SUMS](https://github.com/mittai17/ChivyxGurad/releases/download/v0.1.0/SHA256SUMS), then verify and unpack:
 
 ```sh
 sha256sum --ignore-missing --check SHA256SUMS
 unzip ChivyxGurad-v0.1.0-Testnet-evidence.zip -d full-orbit-evidence
 ```
 
-From the source repository root, set `evidence` to the extracted path and import into a new directory:
+From the repository root, import the packet and verify it locally:
 
 ```sh
 evidence=/path/to/full-orbit-evidence/ChivyxGurad-testnet-evidence-z70ruowd
@@ -198,19 +145,43 @@ cli=target/debug/chivyxgurad
 "$cli" --json verify --packet review-packet
 ```
 
-Offline verification of this packet reports `Executed`, `is_verified: false`, and exit `5`: the receipt is stored, but current ledger state was not checked. To inspect those same bytes, run `cargo run --locked -p chivyxgurad-studio -- review-packet` or `"$cli" dashboard --packet review-packet`.
-
-For an optional live read-only replay, use the public source address and transaction in [the Testnet record](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay). No signer key is required. RPC limits, a Testnet reset, or a newer upgrade may prevent a live match; `live-replay.json` in the bundle is an archived result, not a substitute for a current check.
-
-## Shell completions and read-only terminal dashboard
-
-Shell completion is built by default. Print a script for `bash`, `zsh`, `fish`, `elvish`, or `powershell` to stdout; `--json` is rejected with exit `2`:
+For this packet, offline verification reports `Executed`, `is_verified: false`, and exit `5`: the receipt is stored, but current ledger state was not checked. Inspect the same bytes in [Studio](#studio) or the [terminal dashboard](#terminal-dashboard):
 
 ```sh
-target/debug/chivyxgurad completions bash > ~/.local/share/bash-completion/completions/chivyxgurad
+cargo run --locked -p chivyxgurad-studio -- review-packet
+"$cli" dashboard --packet review-packet
 ```
 
-The optional terminal dashboard is enabled with the `dashboard` feature. It reads local evidence only and never queries the ledger, signs, deploys, approves, or submits:
+An optional live read-only replay needs only the public source address and transaction in the [Testnet record](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay). No signer key is required. RPC limits, a Testnet reset, or a newer upgrade may prevent a live match; `live-replay.json` in the bundle is archived evidence, not a substitute for a current check.
+
+## Studio
+
+Studio is a read-only nine-area Dioxus 0.7.10 desktop/HTML evidence console:
+
+**Command Center · Smart Contract Explorer · Contract Intelligence · Regression Findings · Quantum Security Center · Release Management · Policy & Authorization · Evidence Explorer · Transaction Explorer**
+
+It includes a source bar for packet, report, interface, event and resource inputs, a `Ctrl/⌘ K` command palette, and keyboard-focus restoration. Start with no argument to enter a path in the UI, or open a packet directory or comparison report directly:
+
+```sh
+cargo run --locked -p chivyxgurad-studio -- release-packet
+cargo run --locked -p chivyxgurad-studio -- report.json
+```
+
+Studio shows scenario results, manifest bindings, seven-check offline verification, resource metering, and imported event-index pages. It never invents security scores or verified badges. Standalone imported receipts are labeled `Imported receipt — unverified`, imported events `Indexed event`, and stored policy snapshots are clearly marked as snapshots rather than live chain state.
+
+Studio passed **134 native AT-SPI/Xvfb UI checks with 0 failures** across all nine screens, five viewport sizes, and six packet states, plus hosted P0 CI. See [CI and QA](docs/ci.md) for coverage details. `Aerospace Intelligence` is intentionally not a Studio screen; Section 25 remains research-only in [space architecture](docs/space-architecture.md).
+
+To export the public subset as a script-free static HTML page:
+
+```sh
+cargo run --locked -p chivyxgurad-studio -- --export-html report.json index.html
+```
+
+The [P1 workflow](.github/workflows/p1.yml) builds the demo and exports that page. GitHub Pages publication is optional and not enabled.
+
+## Terminal dashboard
+
+The optional Ratatui TUI reads local evidence only and never queries the ledger, signs, deploys, approves, or submits:
 
 ```sh
 cargo build --locked -p chivyxgurad-cli --features dashboard
@@ -218,64 +189,140 @@ target/debug/chivyxgurad dashboard --packet release-packet
 target/debug/chivyxgurad dashboard --report report.json --receipt receipt.json
 ```
 
-The **Verify**, **Comparison**, and **Receipt** pages load the supplied packet's `report.json` or `receipt.json` unless `--report` or `--receipt` overrides it. A standalone receipt is always labelled `IMPORTED RECEIPT — UNVERIFIED`; missing or malformed files fail closed on the page. Use `Tab` / `Shift+Tab` (or `Left` / `Right`) for pages, `Up` / `Down`, `PageUp` / `PageDown`, `Home` / `End` to scroll, `r` to reload, and `q`, `Esc`, or `Ctrl+C` to exit. It requires a TTY, rejects `--json` with exit `2`, honors `NO_COLOR`, and shows a resize guard below 42×9 cells.
+Use `Tab` / `Shift+Tab` (or `Left` / `Right`) to switch **Verify**, **Comparison** and **Receipt** pages, `Up` / `Down`, `PageUp` / `PageDown`, `Home` / `End` to scroll, `r` to reload, and `q`, `Esc`, or `Ctrl+C` to exit. Standalone receipts are always labeled `IMPORTED RECEIPT — UNVERIFIED`; missing or malformed files fail closed. The dashboard requires a TTY, honors `NO_COLOR`, rejects `--json` with exit `2`, and shows a resize guard below 42×9 cells.
 
-## Studio
-
-Studio is a read-only nine-area Dioxus 0.7.10 desktop/HTML evidence console: **Command Center**, **Smart Contract Explorer**, **Contract Intelligence**, **Regression Findings**, **Quantum Security Center** (sidebar **Quantum Security**), **Release Management**, **Policy & Authorization**, **Evidence Explorer**, and **Transaction Explorer**. It also provides a source bar for packet/report/interface/event/resource inputs, a `Ctrl/⌘ K` command palette, and keyboard-focus restoration. Start it with no argument to enter a path in the UI, or pass a packet directory or comparison `report.json`:
+Shell completions are built by default for `bash`, `zsh`, `fish`, `elvish`, and `powershell`:
 
 ```sh
-cargo run --locked -p chivyxgurad-studio -- release-packet
-cargo run --locked -p chivyxgurad-studio -- report.json
+target/debug/chivyxgurad completions bash > ~/.local/share/bash-completion/completions/chivyxgurad
 ```
 
-It displays scenario results, manifest bindings, 7-check offline verification, resource metering, and imported event-index pages without invented security scores or fabricated verified badges. Standalone imported receipts are shown as `Imported receipt — unverified`, imported ledger events as `Indexed event`, and unmatched standalone evidence remains visible without being counted in the active release summary. A final native AT-SPI/Xvfb QA run recorded 134 checks with 0 failures across all nine screens at 1500×960, 1024×768, 900×700, 720×640, and 640×600, including six packet states, 65 ms path entry, a missing-path error, findings filters, palette navigation and focus restoration, and palette bounds after scrolling; this is local UI evidence only, not live RPC verification.
+## Live Testnet release workflow
 
-`Aerospace Intelligence` is not a functional Studio screen. The Section 25 work remains research-only and is documented in [space architecture](docs/space-architecture.md) and the [submission roadmap](docs/submission/roadmap.md).
-
-To render the public subset as a script-free static HTML page:
+These steps assume an **owned, already deployed and initialized contract** with the intended policy. ChivyxGurad does not deploy or initialize contracts.
 
 ```sh
-cargo run --locked -p chivyxgurad-studio -- --export-html report.json index.html
+TARGET=C...owned-contract-id
+SOURCE=your-stellar-cli-identity
+EXPIRY=1234567   # reviewed future Testnet ledger sequence
+scope=(--network testnet --target "$TARGET" --source "$SOURCE")
 ```
 
-The [P1 evidence workflow](.github/workflows/p1.yml) builds the demo and exports the page. A repository operator can enable GitHub Pages with Actions as the source and manually run the workflow with `publish` selected on the default branch. Review what will become public before publishing.
+Live commands default to the SDF Testnet RPC. If unavailable, select the [Tatum public Testnet RPC](https://developers.stellar.org/docs/data/apis/rpc/providers) with `scope+=(--rpc-provider tatum)`. Verify network and protocol first; use one live command at a time and respect provider rate limits. Offline commands do not use this option.
 
-## Portable evidence, inventory, and event indexing
+Generate disposable signing keys **outside Git** in a private directory. Key files are written with mode `0600`:
 
 ```sh
-"$cli" --json release export --packet release-packet --out signed-packet.json
-"$cli" --json release import --file signed-packet.json --out imported-packet
-"$cli" --json inventory --packet imported-packet
-cargo run --locked -p chivyxgurad-runner --example mldsa_resources
+keys=$(mktemp -d)
+"$cli" keys generate --algorithm ed25519 --out "$keys"
+"$cli" keys generate --algorithm ml-dsa-65 --out "$keys"
 ```
 
-Export and import require valid offline signatures and artifact checks. Export preserves the existing signatures but blocks unresolved or failed submissions rather than silently dropping that state. The journal itself is not transported, and export never proves ledger execution. Inventory reports local algorithm support and packet evidence, not the readiness of a deployed account or validator.
-
-For an independent review, ask the operator who ran the release to export the original packet. Inspect its report and build metadata before sharing. Do not edit the committed report or WASM bytes: that invalidates the signed commitments. Never share a key directory, local submission journal, or transaction-signing configuration.
+### 1. Prepare the release packet
 
 ```sh
-"$cli" release import --file original-export.json --out review-packet
-"$cli" --json verify --packet review-packet
+"$cli" init "${scope[@]}" --out policy-public.json
+"$cli" release prepare "${scope[@]}" \
+  --candidate v2.wasm --expires-at-ledger "$EXPIRY" --out release-packet
 ```
 
-Inspect the individual checks and `is_verified`. An imported receipt is not fresh ledger verification. Live `verify --tx` also requires the current executable and policy sequence to match the release. A superseded release can retain successful historical ledger evidence without passing current-state verification.
+`release prepare` fetches the deployed WASM by content hash, verifies its SHA-256 and version against live policy, runs the differential suite, and writes an unsigned packet with `manifest.json`, `manifest.bin`, `report.json`, `policy-public.json` and `candidate.wasm`. If testing fails it writes only `report.json` and returns `3`. Review the packet and the returned `manifest_sha256` before signing. Pass `--build-info path/to/build-info.json` in the [documented format](docs/interfaces.md) to bind canonical build metadata; this authenticates signer-supplied metadata but does not independently attest the builder.
 
-`index-events` reads one page of confirmed Testnet contract events. Give it `--network testnet --target "$TARGET" --start-ledger "$START_LEDGER" --out page-001.json`. Resume with `--previous page-001.json --out page-002.json` instead of `--start-ledger`. Keep the previous page if a request fails or an event's transaction is unconfirmed. Deduplicate archived pages by network and event ID. The RPC's retention window limits backfill; missing history is not silently skipped.
+### 2. Sign independently
 
-Reviewer thresholds, key rotation and freeze/unfreeze are available as contract entrypoints, with [offline policy authorization verification](docs/interfaces.md). The live release CLI remains scoped to the original self-upgrade path with no additional reviewer threshold. See the [Soroban SDK consumer example](contracts/release-gate/tests/sdk_consumer.rs) for reading a current approval from a pinned standalone gate. An approval receipt does not prove an external contract executed its upgrade.
+```sh
+"$cli" release sign "${scope[@]}" --packet release-packet \
+  --key "$keys/classical.key" --manifest-sha256 "$DIGEST"
+"$cli" release sign "${scope[@]}" --packet release-packet \
+  --key "$keys/pq.key" --manifest-sha256 "$DIGEST"
+"$cli" verify --packet release-packet
+```
 
-## Status, Testnet Proof, and References
+Each signer checks the reviewed manifest digest, independently replays the differential suite, verifies live policy and executable state, and refuses keys not authorized by the manifest. Offline `verify` returns `0` only for `Ready` evidence, not for drafts or pending submissions.
 
-- **Stellar Testnet (Protocol 30, rechecked 2026-12-23):** Public RPC corroborated the V1 → corrected V2 → corrected V3 upgrades, counter state, standalone reviewer approval, indexed events, and on-chain failures for expiry and replay. [The Testnet record](docs/testnet.md) separates ledger evidence from the original CLI packet verification and simulation-only checks.
-- **Fresh Testnet run:** The [V1 → corrected V2 upgrade](https://stellar.expert/explorer/testnet/tx/4ce27d28cf7154439693bcd15e5613e5ba0f04418f20df87547da72f565baa12) preserved counter `2`. A separate import of the [completed release packet](docs/submission/testnet-scope.md#completed-evidence-and-independent-replay) verified the transaction, receipt and active executable. Classical-only approval and replay were rejected in simulations, not broadcast. This run does not replace missing packets for the historical upgrades.
-- **Public release verification:** [Hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691) and the exact-tag demo passed at v0.1.0. The Studio follow-up passed [hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51663145031) at `d40cd84`; the raw dependency audit remains non-clean. See the [Studio follow-up notes](docs/submission/studio-candidate-notes.md) and [hybrid architecture](docs/submission/hybrid-architecture.md).
-- **ChivyxGurad Space (Section 25):** Scaffolded research-only aerospace architecture in [space architecture](docs/space-architecture.md) (not operational or flight-certified).
+### 3. Install and execute the guarded upgrade
 
-See the [P0 handoff](docs/p0-handoff.md), [P1 handoff](docs/p1-handoff.md), [P2 handoff](docs/p2-handoff.md), [Testnet record](docs/testnet.md), [limitations](docs/limitations.md), [architecture](docs/architecture.md), [interfaces](docs/interfaces.md), [wire format](docs/protocol.md), [submission docs](docs/submission/submission-checklist.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
+```sh
+"$cli" release upload "${scope[@]}" --packet release-packet
+"$cli" release execute "${scope[@]}" --packet release-packet
+```
+
+`release upload` builds an unsigned envelope, simulates it, signs with the configured identity, journals the hash in `upload.txt`, confirms the exact `TARGET` interactively, broadcasts, polls finality, and verifies the installed bytes equal `candidate.wasm`. If the content hash is already installed and no journal exists, it verifies the bytes and reports `already_installed: true` without submitting.
+
+`release execute` verifies the packet and live state, simulates `approve_and_execute`, journals the hash in `submission.txt`, requires interactive confirmation, broadcasts, and on success checks the receipt, policy transition, release event, and active executable before writing `receipt.json`. Pending or unconfirmed transactions return `5`: preserve the journal and retry to resume polling instead of rebroadcasting.
+
+### 4. Verify independently
+
+```sh
+"$cli" verify "${scope[@]}" --packet release-packet --tx "$TX"
+```
+
+Live verification is read-only: it polls the transaction, checks expiry, receipt, policy, matching release event and active executable, and requires `is_verified: true`. Use `--receipt-out release-packet/receipt.json` to write a receipt after reconciliation if the original submission timed out; existing files are not overwritten. Offline `verify --packet` checks signatures, digests, report, policy binding and local journal state but cannot confirm current ledger height or the active executable.
+
+## Security model
+
+> [!WARNING]
+> This is unaudited Testnet software. Read [SECURITY.md](SECURITY.md), the [threat model](docs/threat-model.md), and [limitations](docs/limitations.md) before any live use.
+
+- **Contract-level approval is not transaction authorization.** Hybrid signatures cover the Soroban release manifest. The outer Stellar transaction is still authorized separately by standard account keys.
+- **A signature binds bytes, not test completeness.** The signed `report_hash` commits to the supplied differential report; it does not prove tests were exhaustive or that storage layout is compatible for arbitrary contracts.
+- **Live verification requires current ledger state.** A stored receipt or policy snapshot is historical evidence. `is_verified: true` requires a confirmed transaction, matching receipt/event, current policy and matching active executable; a later upgrade may supersede earlier state.
+- **The guard is only as strong as the deployed policy.** An authorized replacement of a self-upgrading fixture can remove future guard checks.
+- **Keys stay local.** Key files use `0600` permissions outside Git and never appear in logs, packets or Studio state. Do not reuse Testnet demo keys or commit local journals.
+
+## Status & limitations
+
+**Verified today:** local differential demo, clean-checkout and hosted P0 CI, confirmed Testnet upgrade and receipt evidence, independent packet import/replay, 134-check native Studio QA, and strict workspace formatting, Clippy (`-D warnings`), docs (`-D warnings`), `no_std` protocol/contract builds and golden vectors.
+
+**Current limitations and open product gaps:**
+
+- **Experimental and unaudited** — Testnet-only; Mainnet is intentionally blocked; not production security infrastructure.
+- **One reference ABI** — `compare` runs the guarded-counter scenario suite. Generic project-specific test suites require extending `crates/runner`.
+- **Partial live governance CLI** — reviewer thresholds, standalone `release-gate` operations, key rotation and freeze/unfreeze exist as contract entrypoints and offline policy checks, but the live CLI remains scoped to the self-upgrade workflow with threshold `0`.
+- **Manual deployment and initialization** — operators must deploy and initialize contracts with Stellar CLI before using the release workflow.
+- **Raw dependency audit is not clean** — RustSec reports two inherited vulnerabilities and seven warnings at pinned transitive versions; documented exact-version exceptions exist in CI and [limitations](docs/limitations.md). Direct Ed25519 signing uses `ed25519-dalek 3.0.0`.
+- **No production identity integration yet** — `BuildInfo` is a signed metadata commitment, not SEP-55/Sigstore attestation or SEP-58 reproducible-build verification; no OpenZeppelin `Upgradeable` adapter or MCP server is shipped.
+- **Single-machine key custody** — local `0600` key files are suitable for Testnet demos, not production multi-party custody; hardware/air-gapped signing and recovery governance remain future work.
+- **Optional hosting remains local** — the static Studio export and three-minute walkthrough are prepared locally; GitHub Pages is not enabled.
+- **Aerospace module is research-only** — the Section 25 crates and `space-evidence-registry` demonstrate domain-separated evidence in the workspace but are non-operational and excluded from the core Testnet claim.
+
+See the [limitations](docs/limitations.md) and [feature gap analysis](docs/research/FEATURE_GAP_ANALYSIS.md) for details.
+
+## Documentation
+
+| Document | Purpose |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Workspace boundaries, data flow and crate responsibilities |
+| [Interfaces](docs/interfaces.md) | Packet formats, verification checks, CLI/API contracts and build metadata |
+| [Protocol](docs/protocol.md) | 340-byte `ReleaseManifestV1`, domain tags, hybrid signatures and wire format |
+| [Testnet record](docs/testnet.md) | Confirmed transactions, state reads, simulations and reproducible hashes |
+| [Review scope](docs/submission/testnet-scope.md) | Completed packet, independent replay and evidence boundaries |
+| [Release flow](docs/submission/release-flow.md) | End-to-end maintainer and reviewer workflow |
+| [Threat model](docs/threat-model.md) | Assets, trust assumptions, attacker capabilities and out-of-scope risks |
+| [Limitations](docs/limitations.md) | Known constraints, advisories and unmet production requirements |
+| [CI and QA](docs/ci.md) | Hosted checks, native Studio QA, smoke tests and expected results |
+| [Handoffs](docs/p0-handoff.md) | Requirement-by-requirement local, Testnet and hosted evidence |
+| [Submission notes](docs/submission/studio-candidate-notes.md) | Published follow-up changes, evidence and verification counts |
+| [Hybrid architecture](docs/submission/hybrid-architecture.md) | Why both signatures are required and what they do not prove |
+| [Security policy](SECURITY.md) | Reporting vulnerabilities and operational boundaries |
+| [Contributing](CONTRIBUTING.md) | Development setup, checks and contribution workflow |
+| [Third-party notices](THIRD_PARTY_NOTICES.md) | Licenses, dependencies and AI tooling disclosure |
+
+## Community and contributing
+
+Contributions are welcome under the [Apache-2.0](LICENSE) license. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and run the workspace checks locally:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+```
+
+For security issues, follow [SECURITY.md](SECURITY.md) instead of opening a public issue. See [CHANGELOG.md](CHANGELOG.md) for release scope and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution.
 
 ## License
 
-Project-owned source is licensed under [Apache-2.0](LICENSE). Third-party components retain their own licenses; see [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+Project-owned source is licensed under [Apache-2.0](LICENSE). Third-party components retain their own licenses and are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-For contribution and issue guidance, see [CONTRIBUTING.md](CONTRIBUTING.md). See [CHANGELOG.md](CHANGELOG.md) for release scope.
+<div align="center"><sub>Built for Stellar Soroban · Protocol 30 (CAP-87) · Testnet verified</sub></div>
