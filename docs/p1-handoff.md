@@ -2,7 +2,9 @@
 
 ## Phase / requirement
 
-Master Plan §6.2, Stellar P1. Local implementation, with Testnet evidence for the independent reviewer threshold and the indexed events. See the [Testnet record](testnet.md) for the verified scope. P1 public hosting is still open.
+Master Plan §6.2, Stellar P1. Local implementation, with Testnet evidence for the independent reviewer threshold and the indexed events. See the [Testnet record](testnet.md) for the verified scope. P1 public Pages hosting remains optional and not enabled.
+
+**Studio follow-up (2026-12-24):** [Hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51663145031) passed at `d40cd84` for the redesigned Studio, and the 2026-12-24 native QA recorded **134 checks / 0 failures**. See [Studio follow-up notes](submission/studio-candidate-notes.md); the earlier 44-check line below is historical.
 
 ## Implemented and evidence
 
@@ -18,7 +20,7 @@ Master Plan §6.2, Stellar P1. Local implementation, with Testnet evidence for t
 | Cryptographic inventory | Locally verified | CLI `inventory`; the packet smoke test checks verified approvals without claiming ledger verification. |
 | Resource comparison | Locally verified | `cargo run --offline --locked -p chivyxgurad-runner --example mldsa_resources`. See measurements below. |
 | CLI JSON, exit codes, and Actions example | Locally verified for CLI and workflow commands; hosted run unverified | [.github/workflows/p1.yml](../.github/workflows/p1.yml) generates interface, behavioral, resource, and dashboard evidence. |
-| Public read-only dashboard | Local export and nine-area Studio verified; public hosting pending | Studio `--export-html` produced deterministic outputs; native QA 44 checks / 0 failures covered all nine areas, standalone receipt/event labels, malformed inputs, command palette, keyboard navigation, and responsive layouts. Optional CLI terminal dashboard PTY 34 checks / 0 failures; shell completion available by default. GitHub Pages publication requires operator action. |
+| Public read-only dashboard | Local export and nine-area Studio verified; hosted follow-up CI passed; Pages not enabled | Studio `--export-html` produced deterministic outputs; the 2026-12-24 follow-up native QA recorded **134 checks / 0 failures** across all nine areas, stored-snapshot labels, six packet states, palette focus/scroll bounds, and five responsive layouts. Optional CLI terminal dashboard PTY 34 checks / 0 failures; shell completion available by default. GitHub Pages publication remains unenabled pending separate operator approval. |
 | Deterministic signed portable release packet | Locally verified | `release export` and `release import` verify, preserve, and round-trip existing approvals. Unexpected files and unresolved or failed submissions fail closed. |
 | Ledger event indexing | Testnet verified | `chivyxgurad index-events` indexed 3 live events on `CAA7LW47...` (`6399966`, `6400030`, `6400065`) and 2 events on `CCH24WHX...` (`6399972`, `6400076`) |
 | SDK integration example | Locally verified | [sdk_consumer.rs](../contracts/release-gate/tests/sdk_consumer.rs) checks current approval through a pinned gate and rejects an unrelated target. Approval is not execution. |
@@ -54,4 +56,4 @@ See [testnet.md](testnet.md) for live Testnet `release-gate` (`CCH24WHX...`), `d
 
 ## Next smallest task
 
-After an authorized GitHub push, run the P1 workflow and review its static output before approving Pages publication. Preserve the Testnet packets and original simulation evidence before retention expires; a new transaction requires explicit operator approval.
+Running the P1 workflow remains optional; review its static output before separately approving Pages publication. Preserve the Testnet packets and original simulation evidence before retention expires; a new transaction requires explicit operator approval.

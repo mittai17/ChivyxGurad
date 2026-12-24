@@ -35,8 +35,8 @@
 
 ### Gap 1: Submission & Operational Distribution Gates (Highest Priority Before Dec 29 Cutoff)
 - **Public baseline verified:** [v0.1.0](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0) is published with checksum-verified artifacts. Hosted [P0](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691) passed at the release commit. Hosted P1 and Pages are separate and are not required for the CLI demo.
-- **Candidate verification is separate:** The exact-tag local demo passed in a public clean clone. The unpublished Studio redesign requires its own exact-commit and native checks; the v0.1.0 result does not cover it.
-- **Public evidence & optional media unhosted:** Public-safe fresh Testnet ZIP (`22d03436...`), optional GitHub Pages static Studio export (`p1.yml`), and optional 3-minute demo video (`demo-storyboard.md`) are prepared/drafted locally but not publicly hosted.
+- **Candidate verification is separate:** The exact-tag local demo passed in a public clean clone. The published Studio follow-up passed its own exact-commit checks, 134-check native QA, and [hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51663145031) at `d40cd84`; the v0.1.0 result does not cover it.
+- **Public evidence & optional media:** Public-safe fresh Testnet ZIP (`22d03436...`) is published with v0.1.0. The optional GitHub Pages static Studio export (`p1.yml`) and optional 3-minute demo video are prepared locally but not publicly hosted.
 - **Studio UI visual consistency across remaining 8 screens:** `overview.rs` was upgraded first; the remaining 8 screens in `apps/studio/src/screens/` and native desktop QA across all screens/states are currently being audited and unified (tracked in swarm `#1` & `#2`).
 
 ### Gap 2: CLI-to-Contract Feature Asymmetry (P1 Contract Features vs. CLI Scope)

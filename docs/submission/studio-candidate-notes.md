@@ -1,6 +1,6 @@
-# Studio follow-up candidate — unpublished
+# Studio follow-up — published on main
 
-This is a local follow-up to [v0.1.0](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0), not a retag. Keep contract, CLI, lockfile and workflow changes out of this candidate. The newer Section 25 local research remains in its own workspace and is not brought into the public release by these notes.
+This is a follow-up to [v0.1.0](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0) published on `main`, not a retag. Contract, CLI, lockfile and workflow changes remain out of this follow-up. The newer Section 25 local research remains in its own workspace and is not brought into the public release by these notes.
 
 ## Changes for maintainers and reviewers
 
@@ -15,4 +15,4 @@ The local workspace passed 157 default tests and 160 all-feature tests, all-feat
 
 Fresh public-archive import returned `Executed`, `is_verified: false` and exit `5` offline. A separate read-only Testnet replay returned `Verified`, `is_verified: true`, seven checks passed. Five Ratatui PTY checks passed on the same imported packet with a new dashboard-enabled build. Nothing was signed or sent. See [Testnet scope](testnet-scope.md#completed-evidence-and-independent-replay) and [hybrid architecture](hybrid-architecture.md).
 
-The dependency audit still reports two vulnerabilities and seven warnings; see [limitations](../limitations.md). The [green hosted run](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691) covers only v0.1.0. Hosting the follow-up, enabling Pages or submitting to DoraHacks requires operator approval.
+The dependency audit still reports two vulnerabilities and seven warnings; see [limitations](../limitations.md). The [green hosted run](https://github.com/mittai17/ChivyxGurad/actions/runs/51513390691) covers v0.1.0, and the [hosted follow-up run](https://github.com/mittai17/ChivyxGurad/actions/runs/51663145031) passed for commit `d40cd84`. Enabling Pages or submitting to DoraHacks requires separate operator action.

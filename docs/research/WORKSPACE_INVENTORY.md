@@ -14,7 +14,7 @@
 | `demo-target` | Implemented and verified for the Testnet upgrade | Fixture V1, buggy V2, corrected V2/V3; additional governance entrypoints verified locally, not all live. Authorized replacement can change future checks. |
 | `release-gate` | Implemented and verified for recorded approval | Standalone Testnet reviewed approval and local SDK consumer; approval does not mean external target execution. |
 | `apps/cli` | Implemented and verified for scoped release | Import/export, comparison, interface, verify, inventory, events and read-only Ratatui. Live governance parity is partial; reviewed/standalone writes are not supported by the release workflow. |
-| `apps/studio` | Implemented; exact candidate QA separate | Nine native screens and script-free limited HTML export. Earlier builds had native QA; not an RPC client, signer or release executor. |
+| `apps/studio` | Implemented and verified on follow-up | Nine native screens and script-free limited HTML export; 134 native AT-SPI/Xvfb checks / 0 failures on the 2026-12-24 follow-up. Not an RPC client, signer or release executor. |
 | `space-data` | Experimental, locally tested | Supported OCM/CDM JSON, TLE/OMM, covariance and time checks, column-oriented ephemeris. Not complete CCSDS ingestion. |
 | `conjunction` | Experimental, locally tested | Three-stage screening, interpolation and synthetic oracle. No production catalog or validated scale claim. |
 | `collision-pc` | Experimental, locally tested | Foster, Chan and explicitly labelled `PcMax` surrogate; no operational validity claim. |

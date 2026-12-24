@@ -8,7 +8,7 @@
 
 Focus: Maximize **Working product (30 pts)** and **Code quality (20 pts)** without invalidating existing Testnet WASM hashes (`demo-target` `c88d6f47...`, `release-gate` `b37e74d7...`, `space-evidence-registry` `7e5a21de...`).
 
-**Decision:** Preserve the verified [v0.1.0 baseline](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0). Prioritize median maintainer effort: download, verify, inspect, and reproduce the same release. Studio's redesign and explicit offline labels are a local follow-up; do not wait for a profile migration, generic runner, or new Testnet writes. The `space-evidence-registry` hash refers to a local research build, not deployed Testnet evidence.
+**Decision:** Preserve the verified [v0.1.0 baseline](https://github.com/mittai17/ChivyxGurad/releases/tag/v0.1.0). Prioritize median maintainer effort: download, verify, inspect, and reproduce the same release. Studio's redesign and explicit offline labels are published on `main` after [hosted P0 CI](https://github.com/mittai17/ChivyxGurad/actions/runs/51663145031) passed; do not wait for a profile migration, generic runner, or new Testnet writes. The `space-evidence-registry` hash refers to a local research build, not deployed Testnet evidence.
 
 | Priority | Upgrade / Action | Target Area | Acceptance Gate |
 |---|---|---|---|
